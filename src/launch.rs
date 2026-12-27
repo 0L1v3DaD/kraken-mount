@@ -171,8 +171,16 @@ pub(crate) struct Top {
     on: String,
     pub(crate) fstype: String,
     from: String,
+    /// `f_mntfromname` filled its buffer (88 bytes on FreeBSD 11), so `from` may be truncated.
+    from_cut: bool,
     fsid: libc::fsid_t,
     pub(crate) rdonly: bool,
+}
+
+impl Top {
+    fn from_matches(&self, expected: &str) -> bool {
+        from_matches(&self.from, self.from_cut, expected)
+    }
 }
 
 pub(crate) fn top_mount(path: &str) -> io::Result<Top> {
@@ -184,11 +192,16 @@ pub(crate) fn top_mount(path: &str) -> io::Result<Top> {
     Ok(top_of(&fs))
 }
 
+fn field_cut(buf: &[libc::c_char]) -> bool {
+    buf.iter().position(|&b| b == 0).is_none_or(|n| n + 1 >= buf.len())
+}
+
 fn top_of(fs: &libc::statfs) -> Top {
     Top {
         on: c_field(&fs.f_mntonname),
         fstype: c_field(&fs.f_fstypename),
         from: c_field(&fs.f_mntfromname),
+        from_cut: field_cut(&fs.f_mntfromname),
         fsid: fs.f_fsid,
         rdonly: fs.f_flags & libc::MNT_RDONLY as u64 != 0,
     }
@@ -225,7 +238,7 @@ fn our_app0(all: &[Top], path: &str, from: &str) -> Vec<libc::fsid_t> {
     for m in all.iter().filter(|m| m.on == path) {
         if m.rdonly {
             over_ro = true;
-        } else if over_ro && m.fstype == "nullfs" && m.from == from {
+        } else if over_ro && m.fstype == "nullfs" && m.from_matches(from) {
             ours.push(m.fsid);
         }
     }
@@ -233,8 +246,13 @@ fn our_app0(all: &[Top], path: &str, from: &str) -> Vec<libc::fsid_t> {
 }
 
 /// SMP sandbox_mount_matches(overlay = true): a unionfs whose source (minus "<above>:") is `src`.
+/// Handles FreeBSD 11 `MNAMELEN` truncation when `"<above>:" + src` is >= 88 bytes (`src` >= 80 B).
 fn is_our_overlay(t: &Top, src: &str) -> bool {
-    t.fstype == "unionfs" && t.from.strip_prefix("<above>:").unwrap_or(&t.from) == src
+    if t.fstype != "unionfs" {
+        return false;
+    }
+    let stripped = t.from.strip_prefix("<above>:").unwrap_or(&t.from);
+    from_matches(stripped, t.from_cut, src)
 }
 
 fn same_fsid(a: &libc::fsid_t, b: &libc::fsid_t) -> bool {
@@ -499,7 +517,7 @@ impl Session {
         for (pid, status, at) in &self.exits {
             let when = format!("{} ms after exit", now.saturating_sub(*at));
             if !crate::crash::check(&self.tid, *pid, status, &when) && status.starts_with("killed") {
-                tlog!("{} pid={pid} {status}; no crash dump in {} {when}", self.tid, crate::crash::DIR);
+                tlog!("{} pid={pid} {status}; no crash dump saved from {} {when}", self.tid, crate::crash::DIR);
             }
         }
     }
@@ -656,7 +674,9 @@ impl Session {
     /// False only when the mount failed (worth a retry); kept or occupied paths count as done.
     fn mount_dir(&mut self, path: &str, from: &str, flags: i32) -> bool {
         if let Ok(t) = top_mount(path) {
-            if t.on == path && t.fstype == "nullfs" && (t.from == from || (from == "/data" && t.from == "/user/data")) {
+            if t.on == path && t.fstype == "nullfs"
+                && (t.from_matches(from) || (from == "/data" && t.from == "/user/data"))
+            {
                 tlog!("{} sandbox {from} already mounted from {}", self.tid, t.from);
                 return true;
             }
@@ -677,7 +697,7 @@ impl Session {
         let opts = [("fstype", Some("nullfs")), ("from", Some(from)), ("fspath", Some(path))];
         if let Err(e) = sys::nmount_opt(&opts, flags) {
             tlog!("{} sandbox {from} mount FAILED ({e}): {path}", self.tid);
-            self.remove_dirs(path);
+            self.remove_dirs(path, &[]);
             return false;
         }
         match top_mount(path) {
@@ -694,8 +714,9 @@ impl Session {
     }
 
     /// rmdir (only if empty) of the dirs we created for the mount at `gone`; tried once.
-    fn remove_dirs(&mut self, gone: &str) {
-        let mounted: Vec<&str> = self.data.iter().map(|(p, _)| p.as_str()).collect();
+    /// `kept` holds mounts popped from `self.data` during `unmount_data` that stayed mounted.
+    fn remove_dirs(&mut self, gone: &str, kept: &[(String, libc::fsid_t)]) {
+        let mounted: Vec<&str> = self.data.iter().chain(kept.iter()).map(|(p, _)| p.as_str()).collect();
         for d in dirs_to_remove(&self.made, gone, &mounted) {
             self.made.retain(|m| *m != d);
             match std::fs::remove_dir(&d) {
@@ -705,19 +726,18 @@ impl Session {
         }
     }
 
-    /// Unmounts our sandbox nullfs mounts, newest first, never forced. Errno of the first that stays.
-    fn unmount_data(&mut self) -> Option<i32> {
+    fn unmount_data_with(&mut self, mut umount: impl FnMut(&str, &libc::fsid_t) -> io::Result<()>) -> Option<i32> {
         let mut first_err = None;
         let mut kept = Vec::new();
         while let Some((path, fsid)) = self.data.pop() {
-            match unmount_at(&path, &fsid) {
+            match umount(&path, &fsid) {
                 Ok(()) => {
                     tlog!("{} sandbox nullfs UNMOUNTED: {path}", self.tid);
-                    self.remove_dirs(&path);
+                    self.remove_dirs(&path, &kept);
                 }
-                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::EINVAL)) => self.remove_dirs(&path),
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::EINVAL)) => self.remove_dirs(&path, &kept),
                 Err(e) => {
-                    first_err.get_or_insert(e.raw_os_error().unwrap_or(libc::EIO));
+                    first_err = merge_err(first_err, Some(e.raw_os_error().unwrap_or(libc::EIO)));
                     kept.push((path, fsid));
                 }
             }
@@ -725,6 +745,12 @@ impl Session {
         kept.reverse();
         self.data = kept;
         first_err
+    }
+
+    /// Unmounts our sandbox nullfs mounts, newest first, never forced. Errno of the first that stays
+    /// (preferring EBUSY).
+    fn unmount_data(&mut self) -> Option<i32> {
+        self.unmount_data_with(unmount_at)
     }
 
     /// SMP sync_sandbox_storage_root: the alias of a gone or replaced volume leaves the sandbox
@@ -749,7 +775,7 @@ impl Session {
                 _ => {
                     tlog!("{} drive {alias} gone or replaced; sandbox alias UNMOUNTED: {path}", self.tid);
                     self.data.remove(i);
-                    self.remove_dirs(&path);
+                    self.remove_dirs(&path, &[]);
                     false
                 }
             }
@@ -791,7 +817,7 @@ impl Session {
                 Err(_) => {}
             }
             self.data.retain(|(p, _)| *p != path);
-            self.remove_dirs(&path);
+            self.remove_dirs(&path, &[]);
             if let Some(d) = self.drives.as_mut() {
                 d.retain(|(a, ..)| a != alias);
             }
@@ -867,19 +893,27 @@ impl Session {
         true
     }
 
-    /// SMP cleanup_fakelib_mount + unmount_sandbox_layer: our layers, newest first, never forced.
-    /// A covered layer goes by fsid, never by path. Errno of the first that stays, None when all gone.
-    fn unmount_pass(&mut self) -> Option<i32> {
-        // The backport redirects: deleted only in their own namespace, never forced (nsfs.rs).
-        let busy = self.redirected.as_deref().and_then(nsfs::release);
-        if busy.is_none() {
+    /// Releases `self.redirected` via `release_nsfs`, clearing it only when all entries are gone.
+    fn release_redirects(&mut self, release_nsfs: impl FnOnce(&str) -> Option<i32>) -> Option<i32> {
+        let err = self.redirected.as_deref().and_then(release_nsfs);
+        if err.is_none() {
             self.redirected = None;
         }
+        err
+    }
+
+    /// SMP cleanup_fakelib_mount + unmount_sandbox_layer: our layers, newest first, never forced.
+    /// A covered layer goes by fsid, never by path. Errno of the first that stays (preferring EBUSY),
+    /// None when all gone.
+    fn unmount_pass(&mut self) -> Option<i32> {
+        // The backport redirects: deleted only in their own namespace, never forced (nsfs.rs).
+        // `self.redirected` clears only when nsfs::release returns None (all entries removed).
+        let nsfs_err = self.release_redirects(nsfs::release);
         let Some(lib) = self.lib.clone() else {
             self.layers.clear();
-            return busy;
+            return nsfs_err;
         };
-        let mut first_err = self.unmount_data().or(busy);
+        let mut first_err = merge_err(self.unmount_data(), nsfs_err);
         while let Some(fsid) = self.layers.pop() {
             let rc = match top_mount(&lib) {
                 Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT) | Some(libc::ENOTDIR)) => {
@@ -897,7 +931,7 @@ impl Session {
                 }
                 Err(e) => {
                     // Busy: keep it and every layer below it, so the order stays newest first.
-                    first_err.get_or_insert(e.raw_os_error().unwrap_or(libc::EIO));
+                    first_err = merge_err(first_err, Some(e.raw_os_error().unwrap_or(libc::EIO)));
                     self.layers.push(fsid);
                     break;
                 }
@@ -944,6 +978,29 @@ fn mounts_in<'a>(all: &'a [Top], root: &str) -> Vec<&'a Top> {
 /// The sandbox's mounts are down to ShellCore's own nullfs on `lib`.
 fn only_system_lib(left: &[&Top], lib: &str) -> bool {
     matches!(left, [m] if m.on == lib && m.fstype == "nullfs" && m.from == SYSTEM_LIB)
+}
+
+/// Combines two cleanup errnos, preferring EBUSY so callers retry while anything is still busy.
+fn merge_err(cur: Option<i32>, next: Option<i32>) -> Option<i32> {
+    match (cur, next) {
+        (Some(libc::EBUSY), _) | (_, Some(libc::EBUSY)) => Some(libc::EBUSY),
+        (Some(a), _) => Some(a),
+        (None, b) => b,
+    }
+}
+
+/// Matches a `statfs.f_mntfromname` string against `expected`, tolerating FreeBSD 11 `MNAMELEN = 88`
+/// truncation (both 87-byte NUL-terminated and 88-byte non-NUL buffers, plus a multi-byte UTF-8
+/// sequence split at the boundary and decoded to trailing `U+FFFD` by `c_field`).
+fn from_matches(mounted: &str, cut: bool, expected: &str) -> bool {
+    if mounted == expected {
+        return true;
+    }
+    if !cut {
+        return false;
+    }
+    let prefix = mounted.trim_end_matches('\u{FFFD}');
+    !prefix.is_empty() && expected.starts_with(prefix)
 }
 
 /// The dirs of `made` at or above `gone`, minus any still above a `mounted` path; deepest first.
@@ -1208,7 +1265,7 @@ impl Watcher {
                 .and_then(|p| std::path::Path::new(&p).parent().and_then(|d| d.to_str()).map(str::to_string));
             if let Some(from) = pkg_dir {
                 let path = format!("{root}/app0/{}", crate::cache::PKG_MOUNT_DIR);
-                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && m.from == from) {
+                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && m.from_matches(&from)) {
                     s.data.push((path.clone(), m.fsid));
                 }
             }
@@ -1689,5 +1746,153 @@ impl Watcher {
             tlog!("{} ended sandbox kept ({why}): {root}", r.tid);
             false
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kraken-launch-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn unmount_data_keeps_shared_parent_while_child_mount_stays_busy() {
+        let root = tmp_dir("shared-parent");
+        let mnt = root.join("mnt");
+        let usb0 = mnt.join("usb0");
+        let usb1 = mnt.join("usb1");
+        std::fs::create_dir_all(&usb0).unwrap();
+        std::fs::create_dir_all(&usb1).unwrap();
+
+        let (mnt_s, usb0_s, usb1_s) = (
+            mnt.to_string_lossy().into_owned(),
+            usb0.to_string_lossy().into_owned(),
+            usb1.to_string_lossy().into_owned(),
+        );
+        let z: libc::fsid_t = unsafe { std::mem::zeroed() };
+        let mut s = Session::new("PPSA00001");
+        s.made = vec![mnt_s.clone(), usb0_s.clone(), usb1_s.clone()];
+        s.data = vec![(usb0_s.clone(), z), (usb1_s.clone(), z)];
+
+        // Pop order is newest-first: usb1 fails EBUSY (moves to `kept`), then usb0 succeeds.
+        // Shared parent `mnt` must NOT be removed from `s.made` or rmdir-ed while usb1 is in `kept`.
+        let err = s.unmount_data_with(|path, _| {
+            if path == usb1_s { Err(io::Error::from_raw_os_error(libc::EBUSY)) } else { Ok(()) }
+        });
+        assert_eq!(err, Some(libc::EBUSY));
+        assert!(!usb0.exists());
+        assert!(usb1.exists());
+        assert!(mnt.exists());
+        assert_eq!(s.made, vec![mnt_s.clone(), usb1_s.clone()]);
+        assert_eq!(s.data.len(), 1);
+        assert_eq!(s.data[0].0, usb1_s);
+
+        // Next pass: usb1 unmounts cleanly, and now BOTH usb1 and shared parent `mnt` are removed.
+        let err = s.unmount_data_with(|_, _| Ok(()));
+        assert_eq!(err, None);
+        assert!(!usb1.exists());
+        assert!(!mnt.exists());
+        assert!(s.made.is_empty());
+        assert!(s.data.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_err_preserves_ebusy_priority() {
+        assert_eq!(merge_err(None, None), None);
+        assert_eq!(merge_err(None, Some(libc::EIO)), Some(libc::EIO));
+        assert_eq!(merge_err(Some(libc::EIO), Some(libc::EBUSY)), Some(libc::EBUSY));
+        assert_eq!(merge_err(Some(libc::EBUSY), Some(libc::EIO)), Some(libc::EBUSY));
+        assert_eq!(merge_err(Some(libc::EIO), Some(libc::EPERM)), Some(libc::EIO));
+    }
+
+    #[test]
+    fn release_redirects_keeps_session_non_stale_on_non_ebusy_error() {
+        let mut s = Session::new("PPSA00001");
+        s.redirected = Some("PPSA00001_000".into());
+        s.kept = true;
+        s.no_game = true;
+
+        // Retained with non-EBUSY error: `redirected` stays set and session is NOT stale.
+        assert_eq!(s.release_redirects(|_| Some(libc::EIO)), Some(libc::EIO));
+        assert_eq!(s.redirected.as_deref(), Some("PPSA00001_000"));
+        assert!(!s.stale());
+
+        // Once released (None): `redirected` clears and session can finish/be stale.
+        assert_eq!(s.release_redirects(|_| None), None);
+        assert_eq!(s.redirected, None);
+        assert!(s.stale());
+    }
+
+    fn mk_statfs_from(raw: &[u8], nul_terminated: bool) -> [libc::c_char; 88] {
+        let mut buf = [0 as libc::c_char; 88];
+        let cap = if nul_terminated { 87 } else { 88 };
+        for (dst, &b) in buf.iter_mut().take(cap).zip(raw.iter()) {
+            *dst = b as libc::c_char;
+        }
+        buf
+    }
+
+    fn mk_top(fstype: &str, raw_from: &[u8], nul_terminated: bool) -> Top {
+        let buf = mk_statfs_from(raw_from, nul_terminated);
+        Top {
+            on: "/mnt/sandbox/PPSA23566_000/app0/kraken".into(),
+            fstype: fstype.into(),
+            from: c_field(&buf),
+            from_cut: field_cut(&buf),
+            fsid: unsafe { std::mem::zeroed() },
+            rdonly: false,
+        }
+    }
+
+    #[test]
+    fn statfs_from_matches_ascii_non_nul_utf8_straddle_and_unionfs_overlay() {
+        // 1. Short non-truncated path requires exact equality.
+        let short = "/mnt/ext1/games/PPSA00001";
+        let t_short = mk_top("nullfs", short.as_bytes(), true);
+        assert!(!t_short.from_cut);
+        assert!(t_short.from_matches(short));
+        assert!(!t_short.from_matches("/mnt/ext1/games/PPSA00001/sub"));
+
+        // 2. >=88 B ASCII path truncated at byte 87 (NUL-terminated) AND 88-byte non-NUL buffer.
+        let long = "/mnt/ext1/homebrew/very-long-directory-name-exceeding-freebsd11-mnamelen-limit/PPSA23566_pkg_folder";
+        assert!(long.len() > 88);
+        let t_nul = mk_top("nullfs", long.as_bytes(), true);
+        assert!(t_nul.from_cut);
+        assert!(t_nul.from_matches(long));
+        assert!(!t_nul.from_matches("/mnt/ext1/other"));
+
+        let t_non_nul = mk_top("nullfs", long.as_bytes(), false);
+        assert!(t_non_nul.from_cut);
+        assert_eq!(t_non_nul.from.len(), 88);
+        assert!(t_non_nul.from_matches(long));
+
+        // 3. Multi-byte UTF-8 character straddling byte 87: c_field produces trailing U+FFFD.
+        // '/' (1) + 84 'a's + '/' (1) = 86 ASCII bytes; byte 86 is 0xE6 ('日' lead byte) before NUL at 87.
+        let utf8_path = format!("/{}/日本語_game", "a".repeat(84));
+        assert_eq!(utf8_path.as_bytes()[86], 0xE6);
+        let t_utf8 = mk_top("nullfs", utf8_path.as_bytes(), true);
+        assert!(t_utf8.from_cut);
+        assert!(t_utf8.from.ends_with('\u{FFFD}'));
+        assert!(t_utf8.from_matches(&utf8_path));
+
+        // 4. Unionfs overlay with "<above>:" (8 bytes) + src >= 80 bytes truncates in f_mntfromname.
+        let overlay_src = "/data/krakenmount/caches/very_long_overlay_root_name_for_ps5_game_title/PPSA23566/fakelib";
+        assert!(overlay_src.len() >= 80);
+        let union_from = format!("<above>:{overlay_src}");
+        let t_union = mk_top("unionfs", union_from.as_bytes(), true);
+        assert!(t_union.from_cut);
+        assert!(is_our_overlay(&t_union, overlay_src));
+        assert!(!is_our_overlay(&t_union, "/data/krakenmount/caches/other/fakelib"));
     }
 }
