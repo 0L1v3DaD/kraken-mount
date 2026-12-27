@@ -33,3 +33,84 @@ int __wrap_cpuset_getaffinity(int level, int which, id_t id, size_t size, void *
     }
     return __real_cpuset_getaffinity(level, which, id, size, mask);
 }
+
+/* Serialize ps5-payload-sdk's unlocked kernel R/W and proc_cache primitives.
+ * crt1.o's kernel_copyin/kernel_copyout share global rw_pair/rw_pipe/pipe_addr without a lock,
+ * and kernel_get_proc shares proc_cache/proc_cache_counter without a lock. Because crt1.o runs
+ * kernel_copyout inside _start/__kernel_init/__rtld_sprx_init before PLT imports (such as
+ * pthread_mutex_lock) are bound, these locks are strictly PLT-free atomic spin-sleep locks
+ * (matching ps5upload's sdk-crt krw_take/krw_give). Lock order: kproc_lock -> krw_lock (strict
+ * DAG; kernel_copyin/out are leaf syscalls and never call kernel_get_proc). */
+#include <stdint.h>
+#include <stddef.h>
+#if !defined(__FreeBSD__)
+#include <sched.h>
+#endif
+
+static void km_spin_sleep_1ms(void) {
+#if defined(__FreeBSD__) && defined(__x86_64__)
+    struct { long sec; long nsec; } ts = { 0, 1000000L };
+    register long rax __asm__("rax") = 240; /* SYS_nanosleep */
+    register const void *rdi __asm__("rdi") = &ts;
+    register void *rsi __asm__("rsi") = 0;
+    /* FreeBSD amd64 syscallret writes td_retval[1] into %rdx on success, so %rdx is clobbered. */
+    __asm__ __volatile__("syscall"
+        : "+a"(rax)
+        : "D"(rdi), "S"(rsi)
+        : "rcx", "rdx", "r11", "cc", "memory");
+#else
+    sched_yield();
+#endif
+}
+
+static void km_atomic_lock(unsigned int *slot) {
+    unsigned int spins = 0;
+    for (;;) {
+        unsigned int expected = 0;
+        if (__atomic_compare_exchange_n(slot, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        if (spins < 2000u) {
+            spins++;
+#if defined(__x86_64__)
+            __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+            __asm__ __volatile__("yield");
+#endif
+        } else {
+            km_spin_sleep_1ms();
+        }
+    }
+}
+
+static void km_atomic_unlock(unsigned int *slot) {
+    __atomic_store_n(slot, 0u, __ATOMIC_RELEASE);
+}
+
+static unsigned int km_krw_lock_state = 0;
+static unsigned int km_kproc_lock_state = 0;
+
+int32_t __real_kernel_copyin(const void *udaddr, intptr_t kaddr, size_t len);
+int32_t __real_kernel_copyout(intptr_t kaddr, void *udaddr, size_t len);
+intptr_t __real_kernel_get_proc(pid_t pid);
+
+int32_t __wrap_kernel_copyin(const void *udaddr, intptr_t kaddr, size_t len) {
+    km_atomic_lock(&km_krw_lock_state);
+    int32_t rc = __real_kernel_copyin(udaddr, kaddr, len);
+    km_atomic_unlock(&km_krw_lock_state);
+    return rc;
+}
+
+int32_t __wrap_kernel_copyout(intptr_t kaddr, void *udaddr, size_t len) {
+    km_atomic_lock(&km_krw_lock_state);
+    int32_t rc = __real_kernel_copyout(kaddr, udaddr, len);
+    km_atomic_unlock(&km_krw_lock_state);
+    return rc;
+}
+
+intptr_t __wrap_kernel_get_proc(pid_t pid) {
+    km_atomic_lock(&km_kproc_lock_state);
+    intptr_t proc = __real_kernel_get_proc(pid);
+    km_atomic_unlock(&km_kproc_lock_state);
+    return proc;
+}

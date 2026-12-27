@@ -313,6 +313,7 @@ fn system_service_fn(nid: &[u8]) -> Option<*mut std::ffi::c_void> {
 }
 
 static LNC: std::sync::OnceLock<Option<LncLaunch>> = std::sync::OnceLock::new();
+static LNC_KILL: std::sync::OnceLock<Option<LncKill>> = std::sync::OnceLock::new();
 
 /// sceLncUtilLaunchApp, after one sceLncUtilInitialize per run (close_app needs it too).
 fn lnc_launch() -> Option<LncLaunch> {
@@ -332,9 +333,12 @@ fn lnc_launch() -> Option<LncLaunch> {
 pub fn close_app(title_id: &str) -> Result<(), String> {
     let (pid, app) = crate::launch::game_app(title_id).ok_or("the game's process is not found")?;
     lnc_launch();
-    // SZ2uH5Abws8 = sceLncUtilKillApp.
-    if let Some(kill) = system_service_fn(b"SZ2uH5Abws8\0") {
-        let rc = unsafe { std::mem::transmute::<*mut std::ffi::c_void, LncKill>(kill)(app) };
+    // SZ2uH5Abws8 = sceLncUtilKillApp (resolved once and cached).
+    let kill = *LNC_KILL.get_or_init(|| {
+        system_service_fn(b"SZ2uH5Abws8\0").map(|f| unsafe { std::mem::transmute::<*mut std::ffi::c_void, LncKill>(f) })
+    });
+    if let Some(kill) = kill {
+        let rc = unsafe { kill(app) };
         crate::log!("{title_id}: sceLncUtilKillApp({app:#x}) pid={pid}: {:#x}", rc as u32);
         if rc == 0 {
             return Ok(());

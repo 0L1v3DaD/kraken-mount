@@ -154,6 +154,8 @@ struct Active {
     app0: String,
     ns: Ns,
     dsts: Vec<CString>,
+    /// Last logged cleanup errno so 5 s retries do not flood kraken.log while nothing changes.
+    last_err: Option<i32>,
 }
 
 /// Keyed by sandbox dir name ("PPSA00000_000").
@@ -247,12 +249,20 @@ fn delete(fd: i32, dst: &CString) -> io::Result<()> {
 
 /// Deletes `dsts` newest first, keeping the ones that stay. Returns the first error, preserving
 /// EBUSY priority over non-EBUSY errors so callers keep retrying while any redirect is busy.
-fn delete_all_with(tid: &str, dsts: &mut Vec<CString>, mut del: impl FnMut(&CString) -> io::Result<()>) -> io::Result<()> {
+/// Per-destination logs are emitted only when `verbose` is true (first failing pass or errno change).
+fn delete_all_with(
+    tid: &str,
+    dsts: &mut Vec<CString>,
+    verbose: bool,
+    mut del: impl FnMut(&CString) -> io::Result<()>,
+) -> io::Result<()> {
     let mut first: Option<io::Error> = None;
     let mut kept = Vec::new();
     while let Some(d) = dsts.pop() {
         if let Err(e) = del(&d) {
-            tlog!("{tid} backport redirect delete FAILED errno={} ({e}): {}", e.raw_os_error().unwrap_or(0), d.to_string_lossy());
+            if verbose {
+                tlog!("{tid} backport redirect delete FAILED errno={} ({e}): {}", e.raw_os_error().unwrap_or(0), d.to_string_lossy());
+            }
             let is_busy = e.raw_os_error() == Some(libc::EBUSY);
             let have_busy = first.as_ref().is_some_and(|f| f.raw_os_error() == Some(libc::EBUSY));
             if first.is_none() || (is_busy && !have_busy) {
@@ -267,7 +277,8 @@ fn delete_all_with(tid: &str, dsts: &mut Vec<CString>, mut del: impl FnMut(&CStr
 }
 
 fn delete_all(a: &mut Active, fd: i32) -> io::Result<()> {
-    delete_all_with(&a.tid, &mut a.dsts, |d| delete(fd, d))
+    let verbose = a.last_err.is_none();
+    delete_all_with(&a.tid, &mut a.dsts, verbose, |d| delete(fd, d))
 }
 
 pub enum Applied {
@@ -333,7 +344,7 @@ pub fn apply(tid: &str, sandbox: &str, backport: Option<&Path>, hide_ampr: bool)
     }
     let ctl = control()?;
     let fd = ctl.as_raw_fd();
-    let mut a = Active { tid: tid.to_string(), root: backport.map(Path::to_path_buf), app0, ns, dsts: Vec::new() };
+    let mut a = Active { tid: tid.to_string(), root: backport.map(Path::to_path_buf), app0, ns, dsts: Vec::new(), last_err: None };
     // Resolved before nsfsctl was opened: never into a namespace replaced in the meantime.
     match status(&a) {
         Ok(true) => {}
@@ -409,8 +420,11 @@ fn release_in(
             }
             Err(e) => {
                 let code = e.raw_os_error().unwrap_or(libc::EIO);
-                if code != libc::EBUSY {
-                    tlog!("{} backport redirects retained ({e}): {} in {}", a.tid, a.dsts.len(), a.app0);
+                if a.last_err != Some(code) {
+                    a.last_err = Some(code);
+                    if code != libc::EBUSY {
+                        tlog!("{} backport redirects retained ({e}): {} in {}", a.tid, a.dsts.len(), a.app0);
+                    }
                 }
                 if code == libc::EBUSY || err.is_none() {
                     err = Some(code);
@@ -441,6 +455,7 @@ mod tests {
             app0: app0.into(),
             ns: Ns { dev: 1, fsid: unsafe { std::mem::zeroed() } },
             dsts: dsts.iter().map(|s| CString::new(*s).unwrap()).collect(),
+            last_err: None,
         }
     }
 
@@ -448,7 +463,7 @@ mod tests {
     fn delete_all_preserves_ebusy_priority_over_other_errors() {
         // EBUSY first, then EIO (newest-first pop order: b then a).
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, |d| {
+        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| {
             if d.to_str() == Ok("/b") { Err(os_err(libc::EBUSY)) } else { Err(os_err(libc::EIO)) }
         })
         .unwrap_err();
@@ -457,7 +472,7 @@ mod tests {
 
         // EIO first, then EBUSY: EBUSY still wins.
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap(), CString::new("/c").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, |d| match d.to_str().unwrap() {
+        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| match d.to_str().unwrap() {
             "/c" => Err(os_err(libc::EIO)),
             "/b" => Ok(()),
             _ => Err(os_err(libc::EBUSY)),
@@ -468,11 +483,25 @@ mod tests {
 
         // Non-EBUSY errors only: first error is returned.
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, |d| {
+        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| {
             if d.to_str() == Ok("/b") { Err(os_err(libc::EPERM)) } else { Err(os_err(libc::EIO)) }
         })
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[test]
+    fn release_tracks_last_err_to_throttle_repeated_retry_logs() {
+        let mut active = vec![("PPSA00001_000".into(), mk_active("PPSA00001", "/mnt/sandbox/PPSA00001_000/app0", &["/a"]))];
+        assert_eq!(active[0].1.last_err, None);
+        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EPERM))), Some(libc::EPERM));
+        assert_eq!(active[0].1.last_err, Some(libc::EPERM));
+        // Repeated same errno keeps last_err = Some(EPERM) (silent on retry).
+        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EPERM))), Some(libc::EPERM));
+        assert_eq!(active[0].1.last_err, Some(libc::EPERM));
+        // Different errno updates last_err so the transition is logged.
+        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EIO))), Some(libc::EIO));
+        assert_eq!(active[0].1.last_err, Some(libc::EIO));
     }
 
     #[test]

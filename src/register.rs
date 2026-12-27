@@ -474,17 +474,46 @@ const TITLE_DIR_LIMIT: Duration = Duration::from_secs(120);
 /// ps4mount's limit for the uninstall.
 const UNINSTALL_LIMIT: Duration = Duration::from_secs(60);
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResolveErr {
+    /// The symbol genuinely did not resolve on this firmware (cached in `OnceLock`).
+    Missing(String),
+    /// The bounded step itself failed (timeout, busy APPINST slot, thread spawn): transient, retryable.
+    Step(String),
+}
+
+impl ResolveErr {
+    fn into_message(self) -> String {
+        match self {
+            ResolveErr::Missing(s) | ResolveErr::Step(s) => s,
+        }
+    }
+}
+
+fn resolved_with<F: Copy + Send + Sync + 'static>(
+    cell: &'static OnceLock<Result<F, String>>,
+    resolve: fn() -> Result<F, String>,
+    run: impl FnOnce(Box<dyn FnOnce() -> Result<F, String> + Send>) -> Result<Result<F, String>, String>,
+) -> Result<F, ResolveErr> {
+    if let Some(r) = cell.get() {
+        return r.clone().map_err(ResolveErr::Missing);
+    }
+    match run(Box::new(move || cell.get_or_init(resolve).clone())) {
+        Ok(Ok(f)) => Ok(f),
+        Ok(Err(e)) => Err(ResolveErr::Missing(e)),
+        Err(e) => Err(ResolveErr::Step(e)),
+    }
+}
+
 /// The resolved symbol of `cell`, resolved once as a bounded sceAppInstUtil step (the service inits, dlopen and
-/// the kernel lookups run there). A resolution that did not return is an Err, kept by nobody: the late thread
-/// fills `cell`, and no caller ever waits on it.
+/// the kernel lookups run there). A resolution that did not return is `ResolveErr::Step`, kept by nobody:
+/// the late thread fills `cell`, and no caller ever waits on it or mistakes a step failure for a missing symbol.
 fn resolved<F: Copy + Send + Sync + 'static>(
     cell: &'static OnceLock<Result<F, String>>, resolve: fn() -> Result<F, String>, tid: &str,
-) -> Result<F, String> {
-    if let Some(r) = cell.get() {
-        return r.clone();
-    }
-    crate::install::bounded(crate::install::APPINST, "sceAppInstUtil symbol resolution", tid, RESOLVE_LIMIT,
-        move || cell.get_or_init(resolve).clone())?
+) -> Result<F, ResolveErr> {
+    resolved_with(cell, resolve, |job| {
+        crate::install::bounded(crate::install::APPINST, "sceAppInstUtil symbol resolution", tid, RESOLVE_LIMIT, job)
+    })
 }
 
 fn dlerror_str() -> String {
@@ -553,7 +582,7 @@ fn resolve_uninstall() -> Result<UninstallTitle, String> {
 }
 
 pub fn uninstall(tid: &str) -> io::Result<()> {
-    let f = resolved(&UNINSTALL_FN, resolve_uninstall, tid).map_err(err)?;
+    let f = resolved(&UNINSTALL_FN, resolve_uninstall, tid).map_err(|e| err(e.into_message()))?;
     let title_id = CString::new(tid).map_err(|_| err(format!("NUL in {tid}")))?;
     let rc = crate::install::bounded(crate::install::APPINST, "sceAppInstUtilAppUnInstall", tid, UNINSTALL_LIMIT, move || {
         // It may have waited for another call: after rest mode another copy may own the title.
@@ -601,7 +630,7 @@ pub fn install_all_unsafe() -> bool {
 
 /// sceAppInstUtilAppInstallTitleDir(tid, "/user/app/", NULL); 0 and 0x80990002 are success.
 pub fn install_title_dir(title_id: &str) -> io::Result<()> {
-    let f = resolved(&INSTALL_FN, resolve_install, title_id).map_err(err)?;
+    let f = resolved(&INSTALL_FN, resolve_install, title_id).map_err(|e| err(e.into_message()))?;
     let tid = CString::new(title_id).map_err(|_| err(format!("NUL in {title_id}")))?;
     let base = CString::new(format!("{APP_BASE}/")).expect("no NUL");
     let rc = crate::install::bounded(crate::install::APPINST, "sceAppInstUtilAppInstallTitleDir", title_id, TITLE_DIR_LIMIT, move || {
@@ -625,7 +654,7 @@ pub fn install_all(title_ids: &[String]) -> io::Result<()> {
         return Err(err("sceAppInstUtilAppInstallAll is not used below firmware 6.00".into()));
     }
     let all = if title_ids.is_empty() { TILE_ID.to_string() } else { title_ids.join(", ") };
-    let why = resolved(&INSTALL_FN, resolve_install, &all).err().unwrap_or_default();
+    let why = resolved(&INSTALL_FN, resolve_install, &all).err().map(ResolveErr::into_message).unwrap_or_default();
     // The call takes about 0.7 s per /user/app folder.
     let folders = fs::read_dir(APP_BASE).map_or(0, |d| d.count()) as u64;
     let limit = Duration::from_secs(120 + 2 * folders);
@@ -683,8 +712,10 @@ fn register_inner(title_id: &str, app0: &Path, sce_sys: &Path, backport: Option<
     ctx(copy_appmeta(title_id, sce_sys, &appmeta), || format!("appmeta -> {}", appmeta.display()))?;
     ctx(update_trophy_metadata(title_id, sce_sys), || "trophy metadata".into())?;
     mount_inner(title_id, app0, backport, false)?;
-    if resolved(&INSTALL_FN, resolve_install, title_id).is_err() {
-        return Ok(false);
+    match resolved(&INSTALL_FN, resolve_install, title_id) {
+        Ok(_) => {}
+        Err(ResolveErr::Missing(_)) => return Ok(false),
+        Err(ResolveErr::Step(e)) => return Err(err(e)),
     }
     install_title_dir(title_id)?;
     // ponytail: SMP's fixed 200 ms (sm_install.c) for the install's app.db row to land; a row
@@ -1189,13 +1220,17 @@ fn ensure_tile(port: u16) -> io::Result<String> {
         log!("tile {TILE_ID}: not in {APP_DB}; registering it");
     }
     ctx(fs::write(TILE_MARKER, "pending\n"), || format!("write {TILE_MARKER}"))?;
-    if let Err(e) = resolved(&INSTALL_FN, resolve_install, TILE_ID) {
-        // No InstallAll there: the pending marker makes the next start try again.
-        if install_all_unsafe() {
-            return Err(err(e));
+    match resolved(&INSTALL_FN, resolve_install, TILE_ID) {
+        Ok(_) => {}
+        Err(ResolveErr::Step(e)) => return Err(err(e)),
+        Err(ResolveErr::Missing(e)) => {
+            // No InstallAll there: the pending marker makes the next start try again.
+            if install_all_unsafe() {
+                return Err(err(e));
+            }
+            *TILE_STAGED.lock().unwrap() = Some(hash);
+            return Ok(format!("staged for the next sceAppInstUtilAppInstallAll, wrote {written:?}"));
         }
-        *TILE_STAGED.lock().unwrap() = Some(hash);
-        return Ok(format!("staged for the next sceAppInstUtilAppInstallAll, wrote {written:?}"));
     }
     install_title_dir(TILE_ID)?;
     ctx(fs::write(TILE_MARKER, format!("{hash}\n")), || format!("write {TILE_MARKER}"))?;
@@ -1208,5 +1243,30 @@ pub fn register_tile(port: u16) {
     match ensure_tile(port) {
         Ok(what) => log!("tile {TILE_ID}: {what}"),
         Err(e) => log!("tile {TILE_ID}: not registered: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolved_separates_step_failure_from_missing_symbol() {
+        static CELL_STEP: OnceLock<Result<usize, String>> = OnceLock::new();
+        // Transient bounded-step failure must return ResolveErr::Step without poisoning the OnceLock.
+        let r1 = resolved_with(&CELL_STEP, || Ok(42), |_| Err("still running".into()));
+        assert_eq!(r1, Err(ResolveErr::Step("still running".into())));
+        assert!(CELL_STEP.get().is_none());
+
+        // Subsequent call succeeds once the slot clears.
+        let r2 = resolved_with(&CELL_STEP, || Ok(42), |job| Ok(job()));
+        assert_eq!(r2, Ok(42));
+
+        // Genuine missing symbol caches in OnceLock and returns ResolveErr::Missing.
+        static CELL_MISSING: OnceLock<Result<usize, String>> = OnceLock::new();
+        let r3 = resolved_with(&CELL_MISSING, || Err("not found".into()), |job| Ok(job()));
+        assert_eq!(r3, Err(ResolveErr::Missing("not found".into())));
+        let r4 = resolved_with(&CELL_MISSING, || Ok(99), |_| panic!("cached result must not re-run bounded step"));
+        assert_eq!(r4, Err(ResolveErr::Missing("not found".into())));
     }
 }

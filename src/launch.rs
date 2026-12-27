@@ -656,7 +656,9 @@ impl Session {
     /// False only when the mount failed (worth a retry); kept or occupied paths count as done.
     fn mount_dir(&mut self, path: &str, from: &str, flags: i32) -> bool {
         if let Ok(t) = top_mount(path) {
-            if t.on == path && t.fstype == "nullfs" && (t.from == from || (from == "/data" && t.from == "/user/data")) {
+            if t.on == path && t.fstype == "nullfs"
+                && (mount_from_matches(&t.from, from) || (from == "/data" && t.from == "/user/data"))
+            {
                 tlog!("{} sandbox {from} already mounted from {}", self.tid, t.from);
                 return true;
             }
@@ -969,6 +971,16 @@ fn merge_err(cur: Option<i32>, next: Option<i32>) -> Option<i32> {
     }
 }
 
+/// FreeBSD 11 `struct statfs.f_mntfromname` has `MNAMELEN = 88` (at most 87 non-NUL bytes).
+/// A nullfs whose source path is >= 88 bytes mounts cleanly via `nmount` but reads back truncated
+/// to 87 bytes in `statfs`.
+const STATFS_FROM_MAX: usize = 87;
+
+fn mount_from_matches(mounted: &str, expected: &str) -> bool {
+    let (m, e) = (mounted.as_bytes(), expected.as_bytes());
+    m == e || (e.len() > STATFS_FROM_MAX && m == &e[..STATFS_FROM_MAX])
+}
+
 /// The dirs of `made` at or above `gone`, minus any still above a `mounted` path; deepest first.
 fn dirs_to_remove(made: &[String], gone: &str, mounted: &[&str]) -> Vec<String> {
     let within = |p: &str, d: &str| p == d || p.strip_prefix(d).is_some_and(|r| r.starts_with('/'));
@@ -1231,7 +1243,7 @@ impl Watcher {
                 .and_then(|p| std::path::Path::new(&p).parent().and_then(|d| d.to_str()).map(str::to_string));
             if let Some(from) = pkg_dir {
                 let path = format!("{root}/app0/{}", crate::cache::PKG_MOUNT_DIR);
-                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && m.from == from) {
+                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && mount_from_matches(&m.from, &from)) {
                     s.data.push((path.clone(), m.fsid));
                 }
             }
@@ -1360,13 +1372,17 @@ impl Watcher {
         }
     }
 
+    fn has_title(&self, tid: &str) -> bool {
+        self.titles.lock().unwrap_or_else(|e| e.into_inner()).contains(tid)
+    }
+
     fn on_exec(&mut self, pid: libc::pid_t) {
         if self.pending.iter().any(|p| p.0 == pid) {
             return;
         }
         match title_of(pid) {
             Some(tid) => {
-                if self.titles().contains(&tid) {
+                if self.has_title(&tid) {
                     self.attach(pid, &tid);
                 }
             }
@@ -1379,6 +1395,9 @@ impl Watcher {
 
     /// SMP: exec pids whose title id was not known yet are repolled until they get one.
     fn poll_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
         let now = now_ms();
         let mut found = Vec::new();
         self.pending.retain(|&(pid, deadline)| match title_of(pid) {
@@ -1388,11 +1407,15 @@ impl Watcher {
             }
             None => now < deadline && alive(pid),
         });
-        let titles = self.titles();
+        if found.is_empty() {
+            return;
+        }
+        {
+            let titles = self.titles.lock().unwrap_or_else(|e| e.into_inner());
+            found.retain(|(_, tid)| titles.contains(tid));
+        }
         for (pid, tid) in found {
-            if titles.contains(&tid) {
-                self.attach(pid, &tid);
-            }
+            self.attach(pid, &tid);
         }
     }
 
@@ -1798,5 +1821,20 @@ mod tests {
         assert_eq!(s.release_redirects(|_| None), None);
         assert_eq!(s.redirected, None);
         assert!(s.stale());
+    }
+
+    #[test]
+    fn mount_from_matches_handles_freebsd11_mnamelen_88_truncation() {
+        let short = "/mnt/ext1/games/PPSA00001";
+        assert!(mount_from_matches(short, short));
+        assert!(!mount_from_matches("/mnt/ext1/games/PPSA00002", short));
+
+        let long = "/mnt/ext1/homebrew/very-long-directory-name-exceeding-freebsd11-mnamelen-limit/PPSA23566_pkg_folder";
+        assert!(long.len() > STATFS_FROM_MAX);
+        let truncated = &long[..STATFS_FROM_MAX];
+        assert!(mount_from_matches(truncated, long));
+        assert!(mount_from_matches(long, long));
+        assert!(!mount_from_matches(&long[..STATFS_FROM_MAX - 1], long));
+        assert!(!mount_from_matches("/mnt/ext1/other", long));
     }
 }

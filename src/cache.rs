@@ -644,7 +644,11 @@ fn repair_module_case_in(
             Ok(false) => {}
             Err(e) => {
                 log!("{tid}: module {} not renamed to {target}: {e}", path.display());
-                ok = false;
+                // A distinct file already holding the built name will never resolve on its own:
+                // log it once and latch the folder instead of re-walking every scan pass.
+                if e.kind() != ErrorKind::AlreadyExists {
+                    ok = false;
+                }
             }
         }
     }
@@ -1967,6 +1971,32 @@ mod tests {
         // Third pass: already latched -> skipped.
         let ran3 = repair_once(&done, &dir, |_| panic!("must not re-run once latched"));
         assert!(!ran3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repair_module_case_latches_permanent_already_exists_collision() {
+        let dir = tmp_dir("collision-latch");
+        let mod_path = dir.join("libfoo.prx");
+        let conflict = dir.join("libFoo.prx");
+        fs::write(&mod_path, make_elf("libFoo.prx")).unwrap();
+        // Distinct target file (different inode): rename_module_ops fails with AlreadyExists.
+        fs::write(&conflict, b"distinct-existing-file").unwrap();
+        let mtime = fs::symlink_metadata(&mod_path).unwrap().modified().unwrap()
+            .duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+        let now = mtime + 120;
+
+        let done = std::sync::Mutex::new(Vec::new());
+        let ran1 = repair_once(&done, &dir, |r| {
+            repair_module_case_in("PPSA00001", r, now, |_, _, _| {
+                Err(Error::new(ErrorKind::AlreadyExists, "already exists"))
+            })
+        });
+        assert!(ran1);
+        assert_eq!(done.lock().unwrap().as_slice(), &[dir.clone()], "permanent AlreadyExists must latch DONE_RUN");
+
+        let ran2 = repair_once(&done, &dir, |_| panic!("must not re-walk permanent AlreadyExists collision"));
+        assert!(!ran2);
         let _ = fs::remove_dir_all(&dir);
     }
 }
