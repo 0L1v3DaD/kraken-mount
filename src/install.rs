@@ -53,9 +53,14 @@ fn slot_hung(slot: &Slot, now: Instant) -> bool {
     slot.left && slot.until.is_none_or(|u| now >= u)
 }
 
+/// Pure rest-gate predicate: blocks install pick/submit/idle while sleeping or while `:8097` is closed.
+fn rest_paused_when(sleeping: bool, rest_closed: bool) -> bool {
+    sleeping || rest_closed
+}
+
 /// Whether rest mode (or its post-wake port rebind window) blocks starting/timing an install.
 fn rest_paused() -> bool {
-    crate::shutdown::sleeping() || crate::web::rest_closed()
+    rest_paused_when(crate::shutdown::sleeping(), crate::web::rest_closed())
 }
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
@@ -1367,5 +1372,25 @@ mod tests {
         assert!(r2.unwrap_err().contains("hung_step is still running"));
         assert!(t0.elapsed() < Duration::from_millis(200));
         std::thread::sleep(Duration::from_millis(550));
+    }
+
+    #[test]
+    fn rest_gate_blocks_install_pick_while_port_still_closed_after_wake() {
+        let sleeping = Arc::new(AtomicBool::new(false));
+        let rest_closed = Arc::new(AtomicBool::new(true));
+        let picked = Arc::new(AtomicBool::new(false));
+        let (s2, rc2, p2) = (sleeping.clone(), rest_closed.clone(), picked.clone());
+        let worker = std::thread::spawn(move || {
+            while rest_paused_when(s2.load(Ordering::SeqCst), rc2.load(Ordering::SeqCst)) {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            p2.store(true, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        // Even with sleeping=false (grace ended), rest_closed=true (1 s rebind sleep) MUST hold the worker.
+        assert!(!picked.load(Ordering::SeqCst));
+        rest_closed.store(false, Ordering::SeqCst);
+        worker.join().unwrap();
+        assert!(picked.load(Ordering::SeqCst));
     }
 }

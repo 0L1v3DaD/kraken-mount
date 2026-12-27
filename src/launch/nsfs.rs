@@ -249,19 +249,19 @@ fn delete(fd: i32, dst: &CString) -> io::Result<()> {
 
 /// Deletes `dsts` newest first, keeping the ones that stay. Returns the first error, preserving
 /// EBUSY priority over non-EBUSY errors so callers keep retrying while any redirect is busy.
-/// Per-destination logs are emitted only when `verbose` is true (first failing pass or errno change).
+/// Per-destination logs are emitted via `log_fail` only when `verbose` is true.
 fn delete_all_with(
-    tid: &str,
     dsts: &mut Vec<CString>,
     verbose: bool,
     mut del: impl FnMut(&CString) -> io::Result<()>,
+    mut log_fail: impl FnMut(&CString, &io::Error),
 ) -> io::Result<()> {
     let mut first: Option<io::Error> = None;
     let mut kept = Vec::new();
     while let Some(d) = dsts.pop() {
         if let Err(e) = del(&d) {
             if verbose {
-                tlog!("{tid} backport redirect delete FAILED errno={} ({e}): {}", e.raw_os_error().unwrap_or(0), d.to_string_lossy());
+                log_fail(&d, &e);
             }
             let is_busy = e.raw_os_error() == Some(libc::EBUSY);
             let have_busy = first.as_ref().is_some_and(|f| f.raw_os_error() == Some(libc::EBUSY));
@@ -277,8 +277,14 @@ fn delete_all_with(
 }
 
 fn delete_all(a: &mut Active, fd: i32) -> io::Result<()> {
+    let tid = a.tid.clone();
     let verbose = a.last_err.is_none();
-    delete_all_with(&a.tid, &mut a.dsts, verbose, |d| delete(fd, d))
+    delete_all_with(
+        &mut a.dsts,
+        verbose,
+        |d| delete(fd, d),
+        |d, e| tlog!("{tid} backport redirect delete FAILED errno={} ({e}): {}", e.raw_os_error().unwrap_or(0), d.to_string_lossy()),
+    )
 }
 
 pub enum Applied {
@@ -393,11 +399,12 @@ pub fn has(sandbox: &str) -> bool {
     ACTIVE.lock().unwrap().iter().any(|(n, _)| n == sandbox)
 }
 
-fn release_in(
+fn release_in_with_log(
     active: &mut Vec<(String, Active)>,
     sandbox: &str,
     mut check_status: impl FnMut(&Active) -> io::Result<bool>,
     mut remove_all: impl FnMut(&mut Active) -> io::Result<()>,
+    mut log_retained: impl FnMut(&Active, &io::Error),
 ) -> Option<i32> {
     let mut err: Option<i32> = None;
     active.retain_mut(|(n, a)| {
@@ -423,7 +430,7 @@ fn release_in(
                 if a.last_err != Some(code) {
                     a.last_err = Some(code);
                     if code != libc::EBUSY {
-                        tlog!("{} backport redirects retained ({e}): {} in {}", a.tid, a.dsts.len(), a.app0);
+                        log_retained(a, &e);
                     }
                 }
                 if code == libc::EBUSY || err.is_none() {
@@ -434,6 +441,17 @@ fn release_in(
         }
     });
     err
+}
+
+fn release_in(
+    active: &mut Vec<(String, Active)>,
+    sandbox: &str,
+    check_status: impl FnMut(&Active) -> io::Result<bool>,
+    remove_all: impl FnMut(&mut Active) -> io::Result<()>,
+) -> Option<i32> {
+    release_in_with_log(active, sandbox, check_status, remove_all, |a, e| {
+        tlog!("{} backport redirects retained ({e}): {} in {}", a.tid, a.dsts.len(), a.app0);
+    })
 }
 
 /// Deletes `sandbox`'s redirects only while their namespace is still at app0. Returns `None` only
@@ -463,45 +481,79 @@ mod tests {
     fn delete_all_preserves_ebusy_priority_over_other_errors() {
         // EBUSY first, then EIO (newest-first pop order: b then a).
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| {
-            if d.to_str() == Ok("/b") { Err(os_err(libc::EBUSY)) } else { Err(os_err(libc::EIO)) }
-        })
+        let err = delete_all_with(
+            &mut dsts,
+            true,
+            |d| if d.to_str() == Ok("/b") { Err(os_err(libc::EBUSY)) } else { Err(os_err(libc::EIO)) },
+            |_, _| {},
+        )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
         assert_eq!(dsts, vec![CString::new("/a").unwrap(), CString::new("/b").unwrap()]);
 
         // EIO first, then EBUSY: EBUSY still wins.
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap(), CString::new("/c").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| match d.to_str().unwrap() {
-            "/c" => Err(os_err(libc::EIO)),
-            "/b" => Ok(()),
-            _ => Err(os_err(libc::EBUSY)),
-        })
+        let err = delete_all_with(
+            &mut dsts,
+            true,
+            |d| match d.to_str().unwrap() {
+                "/c" => Err(os_err(libc::EIO)),
+                "/b" => Ok(()),
+                _ => Err(os_err(libc::EBUSY)),
+            },
+            |_, _| {},
+        )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EBUSY));
         assert_eq!(dsts, vec![CString::new("/a").unwrap(), CString::new("/c").unwrap()]);
 
         // Non-EBUSY errors only: first error is returned.
         let mut dsts = vec![CString::new("/a").unwrap(), CString::new("/b").unwrap()];
-        let err = delete_all_with("PPSA00001", &mut dsts, true, |d| {
-            if d.to_str() == Ok("/b") { Err(os_err(libc::EPERM)) } else { Err(os_err(libc::EIO)) }
-        })
+        let err = delete_all_with(
+            &mut dsts,
+            true,
+            |d| if d.to_str() == Ok("/b") { Err(os_err(libc::EPERM)) } else { Err(os_err(libc::EIO)) },
+            |_, _| {},
+        )
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::EPERM));
     }
 
     #[test]
-    fn release_tracks_last_err_to_throttle_repeated_retry_logs() {
-        let mut active = vec![("PPSA00001_000".into(), mk_active("PPSA00001", "/mnt/sandbox/PPSA00001_000/app0", &["/a"]))];
-        assert_eq!(active[0].1.last_err, None);
-        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EPERM))), Some(libc::EPERM));
-        assert_eq!(active[0].1.last_err, Some(libc::EPERM));
-        // Repeated same errno keeps last_err = Some(EPERM) (silent on retry).
-        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EPERM))), Some(libc::EPERM));
-        assert_eq!(active[0].1.last_err, Some(libc::EPERM));
-        // Different errno updates last_err so the transition is logged.
-        assert_eq!(release_in(&mut active, "PPSA00001_000", |_| Ok(true), |_| Err(os_err(libc::EIO))), Some(libc::EIO));
-        assert_eq!(active[0].1.last_err, Some(libc::EIO));
+    fn release_throttles_per_destination_and_retained_logs_across_retries() {
+        let mut active = vec![("PPSA00001_000".into(), mk_active("PPSA00001", "/mnt/sandbox/PPSA00001_000/app0", &["/a", "/b", "/c"]))];
+        let mut per_dst_logs = 0usize;
+        let mut retained_logs = 0usize;
+        for _ in 0..3 {
+            let rc = release_in_with_log(
+                &mut active,
+                "PPSA00001_000",
+                |_| Ok(true),
+                |a| {
+                    let verbose = a.last_err.is_none();
+                    delete_all_with(&mut a.dsts, verbose, |_| Err(os_err(libc::EPERM)), |_, _| per_dst_logs += 1)
+                },
+                |_, _| retained_logs += 1,
+            );
+            assert_eq!(rc, Some(libc::EPERM));
+        }
+        // 3 failing passes x 3 destinations: only the FIRST pass emits per-dst (3) and retained (1) logs.
+        assert_eq!(per_dst_logs, 3, "only first failing pass may emit per-destination logs");
+        assert_eq!(retained_logs, 1, "repeated identical errno must not re-emit retained logs");
+
+        // Switching to a new errno (EIO) emits 1 new retained transition log.
+        let rc = release_in_with_log(
+            &mut active,
+            "PPSA00001_000",
+            |_| Ok(true),
+            |a| {
+                let verbose = a.last_err.is_none();
+                delete_all_with(&mut a.dsts, verbose, |_| Err(os_err(libc::EIO)), |_, _| per_dst_logs += 1)
+            },
+            |_, _| retained_logs += 1,
+        );
+        assert_eq!(rc, Some(libc::EIO));
+        assert_eq!(retained_logs, 2, "errno change must emit one new retained transition log");
     }
 
     #[test]

@@ -171,8 +171,16 @@ pub(crate) struct Top {
     on: String,
     pub(crate) fstype: String,
     from: String,
+    /// `f_mntfromname` filled its buffer (88 bytes on FreeBSD 11), so `from` may be truncated.
+    from_cut: bool,
     fsid: libc::fsid_t,
     pub(crate) rdonly: bool,
+}
+
+impl Top {
+    fn from_matches(&self, expected: &str) -> bool {
+        from_matches(&self.from, self.from_cut, expected)
+    }
 }
 
 pub(crate) fn top_mount(path: &str) -> io::Result<Top> {
@@ -184,11 +192,16 @@ pub(crate) fn top_mount(path: &str) -> io::Result<Top> {
     Ok(top_of(&fs))
 }
 
+fn field_cut(buf: &[libc::c_char]) -> bool {
+    buf.iter().position(|&b| b == 0).is_none_or(|n| n + 1 >= buf.len())
+}
+
 fn top_of(fs: &libc::statfs) -> Top {
     Top {
         on: c_field(&fs.f_mntonname),
         fstype: c_field(&fs.f_fstypename),
         from: c_field(&fs.f_mntfromname),
+        from_cut: field_cut(&fs.f_mntfromname),
         fsid: fs.f_fsid,
         rdonly: fs.f_flags & libc::MNT_RDONLY as u64 != 0,
     }
@@ -225,7 +238,7 @@ fn our_app0(all: &[Top], path: &str, from: &str) -> Vec<libc::fsid_t> {
     for m in all.iter().filter(|m| m.on == path) {
         if m.rdonly {
             over_ro = true;
-        } else if over_ro && m.fstype == "nullfs" && m.from == from {
+        } else if over_ro && m.fstype == "nullfs" && m.from_matches(from) {
             ours.push(m.fsid);
         }
     }
@@ -233,8 +246,13 @@ fn our_app0(all: &[Top], path: &str, from: &str) -> Vec<libc::fsid_t> {
 }
 
 /// SMP sandbox_mount_matches(overlay = true): a unionfs whose source (minus "<above>:") is `src`.
+/// Handles FreeBSD 11 `MNAMELEN` truncation when `"<above>:" + src` is >= 88 bytes (`src` >= 80 B).
 fn is_our_overlay(t: &Top, src: &str) -> bool {
-    t.fstype == "unionfs" && t.from.strip_prefix("<above>:").unwrap_or(&t.from) == src
+    if t.fstype != "unionfs" {
+        return false;
+    }
+    let stripped = t.from.strip_prefix("<above>:").unwrap_or(&t.from);
+    from_matches(stripped, t.from_cut, src)
 }
 
 fn same_fsid(a: &libc::fsid_t, b: &libc::fsid_t) -> bool {
@@ -657,7 +675,7 @@ impl Session {
     fn mount_dir(&mut self, path: &str, from: &str, flags: i32) -> bool {
         if let Ok(t) = top_mount(path) {
             if t.on == path && t.fstype == "nullfs"
-                && (mount_from_matches(&t.from, from) || (from == "/data" && t.from == "/user/data"))
+                && (t.from_matches(from) || (from == "/data" && t.from == "/user/data"))
             {
                 tlog!("{} sandbox {from} already mounted from {}", self.tid, t.from);
                 return true;
@@ -971,14 +989,18 @@ fn merge_err(cur: Option<i32>, next: Option<i32>) -> Option<i32> {
     }
 }
 
-/// FreeBSD 11 `struct statfs.f_mntfromname` has `MNAMELEN = 88` (at most 87 non-NUL bytes).
-/// A nullfs whose source path is >= 88 bytes mounts cleanly via `nmount` but reads back truncated
-/// to 87 bytes in `statfs`.
-const STATFS_FROM_MAX: usize = 87;
-
-fn mount_from_matches(mounted: &str, expected: &str) -> bool {
-    let (m, e) = (mounted.as_bytes(), expected.as_bytes());
-    m == e || (e.len() > STATFS_FROM_MAX && m == &e[..STATFS_FROM_MAX])
+/// Matches a `statfs.f_mntfromname` string against `expected`, tolerating FreeBSD 11 `MNAMELEN = 88`
+/// truncation (both 87-byte NUL-terminated and 88-byte non-NUL buffers, plus a multi-byte UTF-8
+/// sequence split at the boundary and decoded to trailing `U+FFFD` by `c_field`).
+fn from_matches(mounted: &str, cut: bool, expected: &str) -> bool {
+    if mounted == expected {
+        return true;
+    }
+    if !cut {
+        return false;
+    }
+    let prefix = mounted.trim_end_matches('\u{FFFD}');
+    !prefix.is_empty() && expected.starts_with(prefix)
 }
 
 /// The dirs of `made` at or above `gone`, minus any still above a `mounted` path; deepest first.
@@ -1243,7 +1265,7 @@ impl Watcher {
                 .and_then(|p| std::path::Path::new(&p).parent().and_then(|d| d.to_str()).map(str::to_string));
             if let Some(from) = pkg_dir {
                 let path = format!("{root}/app0/{}", crate::cache::PKG_MOUNT_DIR);
-                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && mount_from_matches(&m.from, &from)) {
+                for m in all.iter().filter(|m| m.on == path && m.fstype == "nullfs" && m.from_matches(&from)) {
                     s.data.push((path.clone(), m.fsid));
                 }
             }
@@ -1823,18 +1845,65 @@ mod tests {
         assert!(s.stale());
     }
 
-    #[test]
-    fn mount_from_matches_handles_freebsd11_mnamelen_88_truncation() {
-        let short = "/mnt/ext1/games/PPSA00001";
-        assert!(mount_from_matches(short, short));
-        assert!(!mount_from_matches("/mnt/ext1/games/PPSA00002", short));
+    fn mk_statfs_from(raw: &[u8], nul_terminated: bool) -> [libc::c_char; 88] {
+        let mut buf = [0 as libc::c_char; 88];
+        let cap = if nul_terminated { 87 } else { 88 };
+        for (dst, &b) in buf.iter_mut().take(cap).zip(raw.iter()) {
+            *dst = b as libc::c_char;
+        }
+        buf
+    }
 
+    fn mk_top(fstype: &str, raw_from: &[u8], nul_terminated: bool) -> Top {
+        let buf = mk_statfs_from(raw_from, nul_terminated);
+        Top {
+            on: "/mnt/sandbox/PPSA23566_000/app0/kraken".into(),
+            fstype: fstype.into(),
+            from: c_field(&buf),
+            from_cut: field_cut(&buf),
+            fsid: unsafe { std::mem::zeroed() },
+            rdonly: false,
+        }
+    }
+
+    #[test]
+    fn statfs_from_matches_ascii_non_nul_utf8_straddle_and_unionfs_overlay() {
+        // 1. Short non-truncated path requires exact equality.
+        let short = "/mnt/ext1/games/PPSA00001";
+        let t_short = mk_top("nullfs", short.as_bytes(), true);
+        assert!(!t_short.from_cut);
+        assert!(t_short.from_matches(short));
+        assert!(!t_short.from_matches("/mnt/ext1/games/PPSA00001/sub"));
+
+        // 2. >=88 B ASCII path truncated at byte 87 (NUL-terminated) AND 88-byte non-NUL buffer.
         let long = "/mnt/ext1/homebrew/very-long-directory-name-exceeding-freebsd11-mnamelen-limit/PPSA23566_pkg_folder";
-        assert!(long.len() > STATFS_FROM_MAX);
-        let truncated = &long[..STATFS_FROM_MAX];
-        assert!(mount_from_matches(truncated, long));
-        assert!(mount_from_matches(long, long));
-        assert!(!mount_from_matches(&long[..STATFS_FROM_MAX - 1], long));
-        assert!(!mount_from_matches("/mnt/ext1/other", long));
+        assert!(long.len() > 88);
+        let t_nul = mk_top("nullfs", long.as_bytes(), true);
+        assert!(t_nul.from_cut);
+        assert!(t_nul.from_matches(long));
+        assert!(!t_nul.from_matches("/mnt/ext1/other"));
+
+        let t_non_nul = mk_top("nullfs", long.as_bytes(), false);
+        assert!(t_non_nul.from_cut);
+        assert_eq!(t_non_nul.from.len(), 88);
+        assert!(t_non_nul.from_matches(long));
+
+        // 3. Multi-byte UTF-8 character straddling byte 87: c_field produces trailing U+FFFD.
+        // '/' (1) + 84 'a's + '/' (1) = 86 ASCII bytes; byte 86 is 0xE6 ('日' lead byte) before NUL at 87.
+        let utf8_path = format!("/{}/日本語_game", "a".repeat(84));
+        assert_eq!(utf8_path.as_bytes()[86], 0xE6);
+        let t_utf8 = mk_top("nullfs", utf8_path.as_bytes(), true);
+        assert!(t_utf8.from_cut);
+        assert!(t_utf8.from.ends_with('\u{FFFD}'));
+        assert!(t_utf8.from_matches(&utf8_path));
+
+        // 4. Unionfs overlay with "<above>:" (8 bytes) + src >= 80 bytes truncates in f_mntfromname.
+        let overlay_src = "/data/krakenmount/caches/very_long_overlay_root_name_for_ps5_game_title/PPSA23566/fakelib";
+        assert!(overlay_src.len() >= 80);
+        let union_from = format!("<above>:{overlay_src}");
+        let t_union = mk_top("unionfs", union_from.as_bytes(), true);
+        assert!(t_union.from_cut);
+        assert!(is_our_overlay(&t_union, overlay_src));
+        assert!(!is_our_overlay(&t_union, "/data/krakenmount/caches/other/fakelib"));
     }
 }
