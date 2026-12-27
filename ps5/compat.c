@@ -63,22 +63,46 @@ static void km_spin_sleep_1ms(void) {
 #endif
 }
 
+/* Separate 64-byte cache lines eliminate false sharing between km_kproc_lock and km_krw_lock
+ * on AMD Zen 2 CCX caches. TTAS + truncated exponential PAUSE backoff (Dice & Kogan
+ * arXiv:2003.05025, arXiv:2511.14608; Skazhenik et al. arXiv:2512.08563) keeps contended
+ * waiters on read-only shared loads instead of firing futile RFO CAS invalidations. */
+struct km_cacheline_lock {
+    _Alignas(64) unsigned int state;
+};
+
+static void km_cpu_relax(void) {
+#if defined(__x86_64__)
+    __asm__ __volatile__("pause");
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield");
+#endif
+}
+
 static void km_atomic_lock(unsigned int *slot) {
+    unsigned int expected = 0;
+    if (__atomic_compare_exchange_n(slot, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return;
+    }
     unsigned int spins = 0;
+    unsigned int backoff = 1u;
     for (;;) {
-        unsigned int expected = 0;
+        while (__atomic_load_n(slot, __ATOMIC_RELAXED) != 0u) {
+            if (spins < 2000u) {
+                spins++;
+                for (unsigned int i = 0; i < backoff; i++) {
+                    km_cpu_relax();
+                }
+                if (backoff < 64u) {
+                    backoff <<= 1;
+                }
+            } else {
+                km_spin_sleep_1ms();
+            }
+        }
+        expected = 0;
         if (__atomic_compare_exchange_n(slot, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return;
-        }
-        if (spins < 2000u) {
-            spins++;
-#if defined(__x86_64__)
-            __asm__ __volatile__("pause");
-#elif defined(__aarch64__)
-            __asm__ __volatile__("yield");
-#endif
-        } else {
-            km_spin_sleep_1ms();
         }
     }
 }
@@ -87,30 +111,30 @@ static void km_atomic_unlock(unsigned int *slot) {
     __atomic_store_n(slot, 0u, __ATOMIC_RELEASE);
 }
 
-static unsigned int km_krw_lock_state = 0;
-static unsigned int km_kproc_lock_state = 0;
+static struct km_cacheline_lock km_krw_lock = { 0 };
+static struct km_cacheline_lock km_kproc_lock = { 0 };
 
 int32_t __real_kernel_copyin(const void *udaddr, intptr_t kaddr, size_t len);
 int32_t __real_kernel_copyout(intptr_t kaddr, void *udaddr, size_t len);
 intptr_t __real_kernel_get_proc(pid_t pid);
 
 int32_t __wrap_kernel_copyin(const void *udaddr, intptr_t kaddr, size_t len) {
-    km_atomic_lock(&km_krw_lock_state);
+    km_atomic_lock(&km_krw_lock.state);
     int32_t rc = __real_kernel_copyin(udaddr, kaddr, len);
-    km_atomic_unlock(&km_krw_lock_state);
+    km_atomic_unlock(&km_krw_lock.state);
     return rc;
 }
 
 int32_t __wrap_kernel_copyout(intptr_t kaddr, void *udaddr, size_t len) {
-    km_atomic_lock(&km_krw_lock_state);
+    km_atomic_lock(&km_krw_lock.state);
     int32_t rc = __real_kernel_copyout(kaddr, udaddr, len);
-    km_atomic_unlock(&km_krw_lock_state);
+    km_atomic_unlock(&km_krw_lock.state);
     return rc;
 }
 
 intptr_t __wrap_kernel_get_proc(pid_t pid) {
-    km_atomic_lock(&km_kproc_lock_state);
+    km_atomic_lock(&km_kproc_lock.state);
     intptr_t proc = __real_kernel_get_proc(pid);
-    km_atomic_unlock(&km_kproc_lock_state);
+    km_atomic_unlock(&km_kproc_lock.state);
     return proc;
 }

@@ -43,11 +43,6 @@ struct Inode {
     logical: u64,
 }
 
-fn inode_offset(ino: u32) -> u64 {
-    let i = u64::from(ino);
-    (i / INODES_PER_BLOCK) * BLOCK + (i % INODES_PER_BLOCK) * INODE_LEN as u64
-}
-
 fn shown(prefix: &str) -> &str {
     if prefix.is_empty() { "uroot" } else { prefix }
 }
@@ -78,16 +73,34 @@ pub(crate) fn walk<R: PRead>(io: &R, img: &Image) -> Result<Vec<Walked>, Error> 
     if inode_count <= u64::from(FIRST_DIR_INODE) || !table_fits {
         return Err(corrupt(format!("implausible inner inode count {inode_count}")));
     }
+    // Keep one 64 KiB inode-table block cached with its own Decoder so directory stream reads
+    // never evict the inode block's Kraken cache and stored tables read ~390 inodes per pread.
+    let inode_cache: core::cell::RefCell<(Option<u64>, Vec<u8>, Decoder)> =
+        core::cell::RefCell::new((None, Vec::new(), Decoder::new()));
     let inode = |ino: u32| -> Result<Inode, Error> {
         if u64::from(ino) >= inode_count {
             return Err(corrupt(format!("inode {ino} is past the table's {inode_count}")));
         }
-        let mut raw = [0u8; INODE_LEN];
-        img.read_mount(io, table_at + inode_offset(ino), &mut raw, &mut dec.borrow_mut())?;
+        let i = u64::from(ino);
+        let blk_off = table_at + (i / INODES_PER_BLOCK) * BLOCK;
+        let in_blk = ((i % INODES_PER_BLOCK) as usize) * INODE_LEN;
+        let mut state = inode_cache.borrow_mut();
+        let (cached_off, buf, idec) = &mut *state;
+        if *cached_off != Some(blk_off) {
+            let need = (mount_size - blk_off).min(BLOCK) as usize;
+            if buf.len() != need {
+                buf.resize(need, 0);
+            }
+            img.read_mount(io, blk_off, buf, idec)?;
+            *cached_off = Some(blk_off);
+        }
+        let raw = buf
+            .get(in_blk..in_blk + INODE_LEN)
+            .ok_or_else(|| corrupt(format!("inode {ino} truncated inside block {blk_off:#x}")))?;
         Ok(Inode {
             mode: u16::from_le_bytes([raw[0], raw[1]]),
-            size: le64(&raw, 8),
-            logical: le64(&raw, 0x60),
+            size: le64(raw, 8),
+            logical: le64(raw, 0x60),
         })
     };
 

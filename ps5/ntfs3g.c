@@ -195,14 +195,24 @@ static ntfs_volume *mount_dev(kntfs_vol_t *v, ntfs_mount_flags flags) {
   return vol;
 }
 
-/* Unmount and mount again with flags; a failed read-write mount falls back to read-only. */
+/* Unmount and mount again with flags; a failed read-write mount falls back to read-only.
+ * ntfs_umount syncs the same on-disk $Bitmap that the new mount opens: preserve free-space
+ * counts so the next GET /api/state (kntfs_free_bytes) does not rescan 64-128 MiB of $Bitmap
+ * over USB while holding v->lock. */
 static int remount(kntfs_vol_t *v, ntfs_mount_flags flags) {
+  int known = NVolFreeSpaceKnown(v->vol);
+  s64 free_clusters = v->vol->free_clusters;
+  s64 free_mft = v->vol->free_mft_records;
   ntfs_umount(v->vol, FALSE);
   errno = 0;
   v->vol = mount_dev(v, flags);
-  if (v->vol) return 0;
-  int rc = neg();
-  if (!(flags & NTFS_MNT_RDONLY)) v->vol = mount_dev(v, NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
+  int rc = v->vol ? 0 : neg();
+  if (!v->vol && !(flags & NTFS_MNT_RDONLY)) v->vol = mount_dev(v, NTFS_MNT_RDONLY | NTFS_MNT_FORENSIC);
+  if (v->vol && known) {
+    v->vol->free_clusters = free_clusters;
+    v->vol->free_mft_records = free_mft;
+    NVolSetFreeSpaceKnown(v->vol);
+  }
   return rc;
 }
 

@@ -170,20 +170,27 @@ fn chunks(p: &Pkg, e: &Entry) -> Result<Vec<Chunk>> {
     Ok(out)
 }
 
-/// Every entry under `dir` (dirs included), recursive, symlinks not followed. Missing dir: empty.
-fn walk(dir: &Path) -> Vec<(PathBuf, fs::Metadata)> {
-    let mut out = Vec::new();
+/// Streams every entry under `dir` (dirs included), recursive, symlinks not followed, without
+/// materializing the full tree in memory (keeps only the pending-directory stack).
+fn walk_each(dir: &Path, f: &mut dyn FnMut(&Path, &fs::Metadata)) {
     let mut todo = vec![dir.to_path_buf()];
     while let Some(d) = todo.pop() {
         let Ok(rd) = fs::read_dir(&d) else { continue };
         for e in rd.flatten() {
-            let Ok(m) = fs::symlink_metadata(e.path()) else { continue };
+            let path = e.path();
+            let Ok(m) = fs::symlink_metadata(&path) else { continue };
             if m.is_dir() {
-                todo.push(e.path());
+                todo.push(path.clone());
             }
-            out.push((e.path(), m));
+            f(&path, &m);
         }
     }
+}
+
+/// Every entry under `dir` (dirs included), recursive, symlinks not followed. Missing dir: empty.
+fn walk(dir: &Path) -> Vec<(PathBuf, fs::Metadata)> {
+    let mut out = Vec::new();
+    walk_each(dir, &mut |p, m| out.push((p.to_path_buf(), m.clone())));
     out
 }
 
@@ -302,7 +309,13 @@ pub fn built_at(tid: &str) -> Option<u64> {
 }
 
 pub fn du(path: &Path) -> u64 {
-    walk(path).iter().filter(|(_, m)| m.is_file()).map(|(_, m)| m.len()).sum()
+    let mut total = 0u64;
+    walk_each(path, &mut |_, m| {
+        if m.is_file() {
+            total += m.len();
+        }
+    });
+    total
 }
 
 /// A PS4 fake install also counts the install files it wrote (ps4fake::footprint).
@@ -394,9 +407,7 @@ impl Access {
         let bits = |p: &Path| if is_module(p) { files | modules } else { files };
         self.entry(path, &m, dirs, bits(path));
         if m.is_dir() {
-            for (p, m) in walk(path) {
-                self.entry(&p, &m, dirs, bits(&p));
-            }
+            walk_each(path, &mut |p, m| self.entry(p, m, dirs, bits(p)));
         }
     }
 }
@@ -627,10 +638,31 @@ fn repair_module_case_in(
 ) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(dev) = fs::metadata(root).map(|m| m.dev()) else { return false };
-    let modules: Vec<_> = walk(root).into_iter()
-        .filter(|(p, m)| m.is_file() && m.dev() == dev
-            && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("prx") || e.eq_ignore_ascii_case("sprx")))
-        .collect();
+    // Filter by d_type + extension before calling lstat so huge game/backport trees (thousands of
+    // non-module asset files) do not pay one lstat syscall per entry during fast_start/scan.
+    let mut modules = Vec::new();
+    let mut todo = vec![root.to_path_buf()];
+    while let Some(d) = todo.pop() {
+        let Ok(rd) = fs::read_dir(&d) else { continue };
+        for e in rd.flatten() {
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                todo.push(e.path());
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let path = e.path();
+            if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("prx") || ext.eq_ignore_ascii_case("sprx")) {
+                continue;
+            }
+            let Ok(m) = fs::symlink_metadata(&path) else { continue };
+            if m.is_file() && m.dev() == dev {
+                modules.push((path, m));
+            }
+        }
+    }
     // mtime only: chmod (fix_access) and a fresh copy set ctime.
     if modules.iter().any(|(_, m)| (0..60).contains(&(now - m.mtime()))) {
         return false;
@@ -842,17 +874,23 @@ pub fn stamp_backport(tid: &str) -> Option<String> {
     Some(stamp["backport"].as_str()?.to_string())
 }
 
-/// Existing paths whose mtime must be older than `.done`. The ampr dir is not one: launch mounts it.
-pub fn inputs(src: &Source, s: &Settings) -> Vec<PathBuf> {
+/// Existing paths and their lstat mtime (reused from walk_each so check() never lstats walked
+/// inputs twice). Missing root paths keep `None` so check() still reports them as missing.
+fn inputs_with_mtime(src: &Source, s: &Settings) -> Vec<(PathBuf, Option<SystemTime>)> {
     let mut v = Vec::new();
+    let mtime = |p: &Path| fs::symlink_metadata(p).and_then(|m| m.modified()).ok();
+    let push_stat = |v: &mut Vec<(PathBuf, Option<SystemTime>)>, p: PathBuf| {
+        let t = mtime(&p);
+        v.push((p, t));
+    };
     match src.kind {
-        Kind::Ps4Pkg => v.push(src.path.clone()),
+        Kind::Ps4Pkg => push_stat(&mut v, src.path.clone()),
         Kind::Pkg => {
-            v.push(src.path.clone());
+            push_stat(&mut v, src.path.clone());
             // The whole backport is copied into a pkg cache.
             if let Some(b) = &src.backport {
-                v.push(b.clone());
-                v.extend(walk(b).into_iter().map(|e| e.0));
+                push_stat(&mut v, b.clone());
+                walk_each(b, &mut |p, m| v.push((p.to_path_buf(), m.modified().ok())));
             }
         }
         // The install itself (app.pkg; an ext copy's dir when it has none) and the backport's lib dir. ponytail: only the lib dir
@@ -860,28 +898,43 @@ pub fn inputs(src: &Source, s: &Settings) -> Vec<PathBuf> {
         // not /system_ex/app/<TID> (a patch installed over it changes the eboot only, seen through emu_state).
         Kind::Installed => {
             let pkg = src.path.join("app.pkg");
-            v.push(if pkg.exists() { pkg } else { src.path.clone() });
+            if let Some(t) = mtime(&pkg) {
+                v.push((pkg, Some(t)));
+            } else {
+                push_stat(&mut v, src.path.clone());
+            }
             if let Some(lib) = bp_lib(src) {
-                v.extend(walk(&lib).into_iter().map(|e| e.0));
-                v.push(lib);
+                walk_each(&lib, &mut |p, m| v.push((p.to_path_buf(), m.modified().ok())));
+                push_stat(&mut v, lib);
             }
         }
         Kind::Folder(_) => {
-            v.push(src.path.join("eboot.bin"));
-            v.push(crate::scan::ci_path(&src.path, "sce_sys/param.json"));
+            let mut candidates = vec![
+                src.path.join("eboot.bin"),
+                crate::scan::ci_path(&src.path, "sce_sys/param.json"),
+            ];
             // A PS4 title is named by its param.sfo.
             if crate::scan::ps4(&src.title_id) {
-                v.push(crate::scan::ci_path(&src.path, "sce_sys/param.sfo"));
+                candidates.push(crate::scan::ci_path(&src.path, "sce_sys/param.sfo"));
             }
-            v.retain(|p| p.exists());
+            for p in candidates {
+                if let Some(t) = mtime(&p) {
+                    v.push((p, Some(t)));
+                }
+            }
             let merged = merges_game_lib(src, s).then(|| src.path.join("fakelib"));
             for lib in lib_dir(src).into_iter().chain(merged) {
-                v.extend(walk(&lib).into_iter().map(|e| e.0));
-                v.push(lib);
+                walk_each(&lib, &mut |p, m| v.push((p.to_path_buf(), m.modified().ok())));
+                push_stat(&mut v, lib);
             }
         }
     }
     v
+}
+
+/// Existing paths whose mtime must be older than `.done`. The ampr dir is not one: launch mounts it.
+pub fn inputs(src: &Source, s: &Settings) -> Vec<PathBuf> {
+    inputs_with_mtime(src, s).into_iter().map(|(p, _)| p).collect()
 }
 
 pub enum Fresh {
@@ -1392,9 +1445,9 @@ pub fn check(src: &Source, s: &Settings) -> Fresh {
         return Fresh::Stale(format!("{IMAGE_FILE} missing"));
     }
     // ponytail: an input with a future mtime (wrong clock on the PC that wrote the USB) rebuilds every scan.
-    for p in inputs(src, s) {
-        // inputs() lists existing paths only, and the stamp records the lib dir used, so a missing one is a removal.
-        let Ok(m) = fs::symlink_metadata(&p).and_then(|m| m.modified()) else {
+    for (p, m) in inputs_with_mtime(src, s) {
+        // inputs_with_mtime reuses walk_each's lstat mtime (1 syscall per entry instead of 2).
+        let Some(m) = m else {
             return Fresh::Stale(format!("{} missing", p.display()));
         };
         if m >= done_mtime {
@@ -1997,6 +2050,17 @@ mod tests {
 
         let ran2 = repair_once(&done, &dir, |_| panic!("must not re-walk permanent AlreadyExists collision"));
         assert!(!ran2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn du_streaming_walk_sums_nested_files_and_ignores_dirs() {
+        let dir = tmp_dir("du-stream");
+        let sub = dir.join("a/b");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("root.bin"), vec![1u8; 123]).unwrap();
+        fs::write(sub.join("nested.bin"), vec![2u8; 4567]).unwrap();
+        assert_eq!(du(&dir), 123 + 4567);
         let _ = fs::remove_dir_all(&dir);
     }
 }
