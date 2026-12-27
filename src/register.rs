@@ -192,7 +192,7 @@ pub(crate) fn mnt_of(st: &libc::statfs) -> (String, Mnt) {
 }
 
 /// statfs of `path`: the mount holding it, as (mount point, layer).
-fn statfs_of(path: &str) -> io::Result<(String, Mnt)> {
+pub(crate) fn statfs_of(path: &str) -> io::Result<(String, Mnt)> {
     let c = CString::new(path).map_err(|_| err(format!("NUL in {path}")))?;
     let mut st: libc::statfs = unsafe { std::mem::zeroed() };
     if unsafe { libc::statfs(c.as_ptr(), &mut st) } != 0 {

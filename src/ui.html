@@ -4303,7 +4303,7 @@ async function poll() {
   // reply is used (and it schedules the next), so an older, slower reply never overwrites it.
   var next, req = ++pollReq;
   try {
-    var r = await fetch('/api/state', { cache: 'no-store' });
+    var r = await fetch(logOpen ? '/api/state' : '/api/state?nolog=1', { cache: 'no-store' });
     if (!r.ok) throw new Error('HTTP ' + r.status);
     next = await r.json();
     if (req !== pollReq) return;
@@ -4366,11 +4366,12 @@ async function poll() {
     if (!navReady) restoreNav(); else saveNav();
     if (typeof renderSettingsInfo === 'function') renderSettingsInfo();
     if (!$('fan').hidden) renderFanCfg();
-    var lines = Array.isArray(state.log) ? state.log : [];
-    var logText = lines.slice(-100).join('\n');
-    if ($('log').textContent !== logText) {
-      setText($('log'), logText);
-      if (logOpen) $('log').scrollTop = $('log').scrollHeight;
+    if (Array.isArray(state.log)) {
+      var logText = state.log.slice(-100).join('\n');
+      if ($('log').textContent !== logText) {
+        setText($('log'), logText);
+        if (logOpen) $('log').scrollTop = $('log').scrollHeight;
+      }
     }
   } catch (e) {
     if (window.console) console.error(e);
@@ -4927,7 +4928,10 @@ $('logtoggle').onclick = function () {
   $('logbox').classList.toggle('open', logOpen);
   this.setAttribute('aria-expanded', String(logOpen));
   setText(this, t(logOpen ? 'hideLog' : 'showLog'));
-  if (logOpen) $('log').scrollTop = $('log').scrollHeight;
+  if (logOpen) {
+    $('log').scrollTop = $('log').scrollHeight;
+    schedule(0);
+  }
 };
 $('q').oninput = function () { setQuery(this.value); };
 var shoulders = document.querySelectorAll('.shoulder[data-step]');
