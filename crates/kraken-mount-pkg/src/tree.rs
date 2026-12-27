@@ -187,3 +187,142 @@ pub(crate) fn walk<R: PRead>(io: &R, img: &Image) -> Result<Vec<Walked>, Error> 
     }
     Ok(out)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoder::Desc;
+    use crate::kraken::{KBlock, Kraken};
+    use crate::outer::OuterFile;
+    use crate::pkg::{Container, Image};
+    use core::cell::Cell;
+
+    struct CountingMem {
+        data: Vec<u8>,
+        reads: Cell<usize>,
+    }
+
+    impl PRead for CountingMem {
+        fn pread(&self, off: u64, buf: &mut [u8]) -> Result<usize, Error> {
+            self.reads.set(self.reads.get() + 1);
+            let o = off as usize;
+            if o >= self.data.len() {
+                return Ok(0);
+            }
+            let n = buf.len().min(self.data.len() - o);
+            buf[..n].copy_from_slice(&self.data[o..o + n]);
+            Ok(n)
+        }
+    }
+
+    fn write_inode(buf: &mut [u8], table_at: usize, ino: u32, mode: u16, size: u64, logical: u64) {
+        let i = u64::from(ino);
+        let at = table_at + ((i / INODES_PER_BLOCK) * BLOCK + (i % INODES_PER_BLOCK) * INODE_LEN as u64) as usize;
+        buf[at..at + 2].copy_from_slice(&mode.to_le_bytes());
+        buf[at + 8..at + 16].copy_from_slice(&size.to_le_bytes());
+        buf[at + 0x60..at + 0x68].copy_from_slice(&logical.to_le_bytes());
+    }
+
+    fn push_dirent(dir: &mut Vec<u8>, ino: u32, kind: u32, name: &str) {
+        let nb = name.as_bytes();
+        let ent_size = (16 + nb.len() + 7) & !7;
+        let start = dir.len();
+        dir.resize(start + ent_size, 0);
+        dir[start..start + 4].copy_from_slice(&ino.to_le_bytes());
+        dir[start + 4..start + 8].copy_from_slice(&kind.to_le_bytes());
+        dir[start + 8..start + 12].copy_from_slice(&(nb.len() as u32).to_le_bytes());
+        dir[start + 12..start + 16].copy_from_slice(&(ent_size as u32).to_le_bytes());
+        dir[start + 16..start + 16 + nb.len()].copy_from_slice(nb);
+    }
+
+    #[test]
+    fn walk_caches_inode_blocks_across_multiple_blocks_and_matches_exact_tree() {
+        // Layout:
+        //   0x00000..0x10000 (1 block): data region (meta_base = 0x10000)
+        //   0x10000..0x20000 (block 1): superblock
+        //   0x20000..0x40000 (blocks 2..4): 2 inode-table blocks (holding >390 inodes: 600 files + 3 dirs)
+        //   0x40000..0x50000 (block 4): directory streams
+        let meta_base = BLOCK;
+        let table_at = (meta_base + BLOCK) as usize;
+        let dirs_at = (meta_base + 3 * BLOCK) as usize;
+        let mount_size = meta_base + 4 * BLOCK;
+        let mut raw = vec![0u8; mount_size as usize];
+
+        let file_count = 600u32;
+        let inode_count = u64::from(FIRST_DIR_INODE + 3 + file_count);
+        let sb = meta_base as usize;
+        raw[sb..sb + 8].copy_from_slice(&2u64.to_le_bytes());
+        raw[sb + 8..sb + 16].copy_from_slice(&SUPERBLOCK_MAGIC.to_le_bytes());
+        raw[sb + 0x20..sb + 0x24].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        raw[sb + 0x30..sb + 0x38].copy_from_slice(&inode_count.to_le_bytes());
+
+        // Root dir (ino 4) -> sub0 (ino 5, 300 files in block 0) + sub1 (ino 6, 300 files spanning block 0->1).
+        let mut root_dir = Vec::new();
+        push_dirent(&mut root_dir, FIRST_DIR_INODE, DIRENT_DOT, ".");
+        push_dirent(&mut root_dir, FIRST_DIR_INODE + 1, DIRENT_DIR, "sub0");
+        push_dirent(&mut root_dir, FIRST_DIR_INODE + 2, DIRENT_DIR, "sub1");
+
+        let mut sub0_dir = Vec::new();
+        let mut sub1_dir = Vec::new();
+        for f in 0..file_count {
+            let ino = FIRST_DIR_INODE + 3 + f;
+            let sz = 100 + u64::from(f);
+            let off = (u64::from(f) * 64) % (meta_base - 1024);
+            write_inode(&mut raw, table_at, ino, 0x81ED, sz, off);
+            let name = format!("f{f:04}.bin");
+            if f < 300 {
+                push_dirent(&mut sub0_dir, ino, DIRENT_FILE, &name);
+            } else {
+                push_dirent(&mut sub1_dir, ino, DIRENT_FILE, &name);
+            }
+        }
+
+        let mut cursor = dirs_at;
+        let put_dir = |buf: &mut [u8], cursor: &mut usize, bytes: &[u8]| -> u64 {
+            let at = *cursor;
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            *cursor += (bytes.len() + 63) & !63;
+            at as u64
+        };
+        let root_off = put_dir(&mut raw, &mut cursor, &root_dir);
+        let sub0_off = put_dir(&mut raw, &mut cursor, &sub0_dir);
+        let sub1_off = put_dir(&mut raw, &mut cursor, &sub1_dir);
+
+        write_inode(&mut raw, table_at, FIRST_DIR_INODE, 0x41ED, root_dir.len() as u64, root_off);
+        write_inode(&mut raw, table_at, FIRST_DIR_INODE + 1, 0x41ED, sub0_dir.len() as u64, sub0_off);
+        write_inode(&mut raw, table_at, FIRST_DIR_INODE + 2, 0x41ED, sub1_dir.len() as u64, sub1_off);
+
+        let block_len = mount_size as u32;
+        let kblock = KBlock {
+            logical: 0,
+            stored_at: 0,
+            len: block_len,
+            stored_len: block_len,
+            desc: Desc { even_len: block_len.min(0x2_0000), mode: 0 },
+        };
+        let img = Image {
+            pfs_offset: 0,
+            meta_base,
+            cnt: Container { content_id: String::new(), entries: Vec::new() },
+            image: OuterFile::test_identity(mount_size),
+            kraken: Kraken { blocks: vec![kblock], mount_size },
+        };
+
+        let io = CountingMem { data: raw, reads: Cell::new(0) };
+        let entries = walk(&io, &img).expect("tree::walk must succeed");
+        // 2 subdirs + 600 files = 602 walked entries.
+        assert_eq!(entries.len(), 602);
+        let files: Vec<&Walked> = entries.iter().filter(|e| !e.is_dir).collect();
+        assert_eq!(files.len(), 600);
+        // Spot-check entries in inode block 0 AND inode block 1 (ino >= 390).
+        let first = files.iter().find(|e| e.path == "sub0/f0000.bin").unwrap();
+        assert_eq!(first.size, 100);
+        let cross = files.iter().find(|e| e.path == "sub1/f0599.bin").unwrap();
+        assert_eq!(cross.size, 699);
+
+        // Without inode-block caching this would do 1 (sb) + 3 (dirs) + 603 (inodes) = 607 preads.
+        // With 64 KiB block caching: 1 (sb) + 3 (dirs) + 2..3 (inode blocks) <= 8 preads!
+        let reads = io.reads.get();
+        assert!(reads <= 8, "expected <= 8 preads with 64 KiB inode cache, got {reads}");
+    }
+}
