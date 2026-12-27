@@ -27,12 +27,12 @@ const UI: &str = include_str!("ui.html");
 #[cfg(not(feature = "ui-gz"))]
 const UI_TYPE: &str = "text/html; charset=utf-8";
 
-/// The bytes `GET /` serves.
-fn ui() -> Vec<u8> {
+/// The bytes `GET /` serves (borrowed directly from the static payload, no per-request copy).
+fn ui() -> &'static [u8] {
     #[cfg(feature = "ui-gz")]
-    return UI.to_vec();
+    return UI;
     #[cfg(not(feature = "ui-gz"))]
-    UI.as_bytes().to_vec()
+    UI.as_bytes()
 }
 
 #[derive(Clone)]
@@ -611,20 +611,49 @@ fn rebind(state: &State) -> Option<TcpListener> {
     }
 }
 
+trait IntoBody {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]>;
+}
+impl IntoBody for &'static [u8] {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+impl IntoBody for &'static str {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Borrowed(self.as_bytes())
+    }
+}
+impl IntoBody for Vec<u8> {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Owned(self)
+    }
+}
+impl IntoBody for String {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Owned(self.into_bytes())
+    }
+}
+impl IntoBody for std::borrow::Cow<'static, [u8]> {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        self
+    }
+}
+
 struct Reply {
     code: u16,
     ctype: &'static str,
-    body: Vec<u8>,
+    body: std::borrow::Cow<'static, [u8]>,
     /// "no-cache" for what the browser's AppCache keeps (page, manifest, images), else "no-store".
     cache: &'static str,
 }
 
-fn reply(code: u16, ctype: &'static str, body: impl Into<Vec<u8>>) -> Reply {
-    Reply { code, ctype, body: body.into(), cache: "no-store" }
+fn reply(code: u16, ctype: &'static str, body: impl IntoBody) -> Reply {
+    Reply { code, ctype, body: body.into_body(), cache: "no-store" }
 }
 
 /// For the AppCache: revalidated on every load, so a new payload's page replaces the kept one.
-fn cached(ctype: &'static str, body: impl Into<Vec<u8>>) -> Reply {
+fn cached(ctype: &'static str, body: impl IntoBody) -> Reply {
     Reply { cache: "no-cache", ..reply(200, ctype, body) }
 }
 
@@ -632,7 +661,7 @@ fn cached(ctype: &'static str, body: impl Into<Vec<u8>>) -> Reply {
 /// Its comment changes with the version and the page, so a new build's page is fetched again.
 fn appcache() -> String {
     static HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let hash = HASH.get_or_init(|| ui().into_iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
+    let hash = HASH.get_or_init(|| ui().iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
     // A 404 entry fails the whole AppCache update: the icon is listed only when the bundle has it.
     let have = cfg!(feature = "self-copy") || Path::new(&format!("{}/icon0.png", crate::BUNDLE)).is_file();
     let icon = if have { "/app-icon.png\n" } else { "" };
@@ -3052,4 +3081,23 @@ fn image(state: &State, tid: &str, names: &[&str]) -> Reply {
         return art(png);
     }
     not_found()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_reply_borrows_static_bytes_without_copying() {
+        let r = cached(UI_TYPE, ui());
+        assert_eq!(r.code, 200);
+        assert_eq!(r.cache, "no-cache");
+        match &r.body {
+            std::borrow::Cow::Borrowed(slice) => {
+                assert!(std::ptr::eq(slice.as_ptr(), ui().as_ptr()));
+                assert_eq!(slice.len(), ui().len());
+            }
+            std::borrow::Cow::Owned(_) => panic!("GET / must borrow static UI bytes without allocating"),
+        }
+    }
 }

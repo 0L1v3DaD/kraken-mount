@@ -385,8 +385,10 @@ until the manifest changes). Toasts follow the console language, not `ui_lang`.
 - Module name case (`repair_module_case`, SMP `repair_module_case_for_source`; once per run per folder, from
   `cache::check` before the build): in a folder game (not an image) and a backport on a writable UFS/BFS under `/data`
   or `/mnt/ext0|1`, a `*.prx`/`*.sprx` whose name differs only in case from its built name (`module_name`) is hard
-  linked to that name (lowercase extension), then unlinked; never over another file. A module modified in the last
-  60 s (mtime) defers the folder to the next pass. Each rename or failure is logged with the title id.
+  linked to that name (lowercase extension), then unlinked (rolling back the link if unlink fails; falling back to
+  `rename` after a `symlink_metadata` check when `link` fails with `EOPNOTSUPP`, e.g. BFS on `/mnt/ext1`); never over
+  a distinct file. A module modified in the last 60 s (mtime) or any rename failure defers the folder to the next pass
+  instead of latching it done. Each rename or failure is logged with the title id.
 - Purge (settings): delete caches of titles not in the library (`register::unmount_title` first, `ps4fake::unmount` for a `.done`
   kind `ps4pkg`, whose registration stays as a folder title's does;
   a dir whose unmount fails is skipped and logged), empty and rebuild the rest. An installed title (`installed::copy_in`
@@ -781,9 +783,9 @@ Namespace identity: app0's `st_dev` + statfs `f_fsid` at creation. Cleanup (the 
 after the exit or when the sandbox dir goes; never forced): the redirects are deleted newest first only while
 that same namespace is still at app0 (ENOENT/EINVAL count as deleted); a namespace no longer in the mount
 table released them; one still mounted elsewhere (covered) is EBUSY and retried like a busy unmount, then
-kept. Other errors keep them, logged. An EBUSY delete is replaced by a later non-EBUSY one (SMP
-`cleanup_session_locked`), so a session with one busy and one failed delete keeps its redirects at once instead of
-retrying for 10 s. The records live in a static (`nsfs::ACTIVE`, keyed by sandbox dir),
+kept. Other errors also keep them, logged, and return their errno so the session stays kept and retries cleanup
+instead of dropping with leaked `ACTIVE` entries. EBUSY keeps priority over non-EBUSY errors so busy redirects
+still retry during the cleanup window. The records live in a static (`nsfs::ACTIVE`, keyed by sandbox dir),
 so a restarted watcher's adopted session still releases them; no new redirects after a restart
 (ponytail). A new payload process knows none: the sandbox teardown releases them with the namespace.
 ampr_installed off (`cache::ng_dropped`: the `.ampr` state's `ampr` is `"drop"`), with or without a backport:
