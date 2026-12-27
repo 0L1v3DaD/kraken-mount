@@ -27,12 +27,12 @@ const UI: &str = include_str!("ui.html");
 #[cfg(not(feature = "ui-gz"))]
 const UI_TYPE: &str = "text/html; charset=utf-8";
 
-/// The bytes `GET /` serves.
-fn ui() -> Vec<u8> {
+/// The bytes `GET /` serves (borrowed directly from the static payload, no per-request copy).
+fn ui() -> &'static [u8] {
     #[cfg(feature = "ui-gz")]
-    return UI.to_vec();
+    return UI;
     #[cfg(not(feature = "ui-gz"))]
-    UI.as_bytes().to_vec()
+    UI.as_bytes()
 }
 
 #[derive(Clone)]
@@ -622,28 +622,128 @@ fn rebind(state: &State) -> Option<TcpListener> {
     }
 }
 
+trait IntoBody {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]>;
+}
+impl IntoBody for &'static [u8] {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Borrowed(self)
+    }
+}
+impl IntoBody for &'static str {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Borrowed(self.as_bytes())
+    }
+}
+impl IntoBody for Vec<u8> {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Owned(self)
+    }
+}
+impl IntoBody for String {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        std::borrow::Cow::Owned(self.into_bytes())
+    }
+}
+impl IntoBody for std::borrow::Cow<'static, [u8]> {
+    fn into_body(self) -> std::borrow::Cow<'static, [u8]> {
+        self
+    }
+}
+
 struct Reply {
     code: u16,
     ctype: &'static str,
-    body: Vec<u8>,
+    body: std::borrow::Cow<'static, [u8]>,
     /// "no-cache" for what the browser's AppCache keeps (page, manifest, images), else "no-store".
     cache: &'static str,
+    /// Optional strong ETag for conditional GET / 304 Not Modified revalidation (RFC 7232).
+    etag: Option<&'static str>,
 }
 
-fn reply(code: u16, ctype: &'static str, body: impl Into<Vec<u8>>) -> Reply {
-    Reply { code, ctype, body: body.into(), cache: "no-store" }
+fn reply(code: u16, ctype: &'static str, body: impl IntoBody) -> Reply {
+    Reply { code, ctype, body: body.into_body(), cache: "no-store", etag: None }
 }
 
 /// For the AppCache: revalidated on every load, so a new payload's page replaces the kept one.
-fn cached(ctype: &'static str, body: impl Into<Vec<u8>>) -> Reply {
+fn cached(ctype: &'static str, body: impl IntoBody) -> Reply {
     Reply { cache: "no-cache", ..reply(200, ctype, body) }
+}
+
+fn ui_hash() -> u64 {
+    static HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HASH.get_or_init(|| ui().iter().fold(0xcbf29ce484222325u64, |h, &b| (h ^ b as u64).wrapping_mul(0x100000001b3)))
+}
+
+fn ui_etag() -> &'static str {
+    static ETAG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ETAG.get_or_init(|| format!("\"{}-{:016x}\"", env!("CARGO_PKG_VERSION"), ui_hash())).as_str()
+}
+
+/// True when request `head` carries an `If-None-Match` header matching `etag` (exact, `W/`, or `*`).
+fn if_none_match(head: &str, etag: &str) -> bool {
+    let bare = etag.strip_prefix("W/").unwrap_or(etag);
+    head.lines().skip(1).any(|line| {
+        let Some((k, v)) = line.split_once(':') else { return false };
+        if !k.trim().eq_ignore_ascii_case("if-none-match") {
+            return false;
+        }
+        v.split(',').any(|tok| {
+            let t = tok.trim();
+            t == "*" || t.strip_prefix("W/").unwrap_or(t) == bare
+        })
+    })
+}
+
+fn query_has_flag(query: &str, key: &str) -> bool {
+    query.split('&').any(|kv| kv == key || kv.strip_prefix(key).is_some_and(|v| v == "=1" || v == "=true"))
+}
+
+fn serve_root(head: &str) -> Reply {
+    let etag = ui_etag();
+    if if_none_match(head, etag) {
+        Reply { code: 304, ctype: "", body: std::borrow::Cow::Borrowed(&[]), cache: "no-cache", etag: Some(etag) }
+    } else {
+        Reply { etag: Some(etag), ..cached(UI_TYPE, ui()) }
+    }
+}
+
+fn serve_state(state: &State, query: &str) -> Reply {
+    let include_log = !query_has_flag(query, "nolog");
+    reply(200, "application/json", api_state(state, include_log))
+}
+
+/// Writes `head` and `body` coalesced via `write_vectored` (handles partial writes without copying `body`).
+fn write_response_vectored(w: &mut impl Write, head: &[u8], body: &[u8]) -> std::io::Result<()> {
+    use std::io::IoSlice;
+    let mut h_off = 0usize;
+    let mut b_off = 0usize;
+    while h_off < head.len() || b_off < body.len() {
+        let n = if h_off < head.len() && b_off < body.len() {
+            w.write_vectored(&[IoSlice::new(&head[h_off..]), IoSlice::new(&body[b_off..])])?
+        } else if h_off < head.len() {
+            w.write(&head[h_off..])?
+        } else {
+            w.write(&body[b_off..])?
+        };
+        if n == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        let h_rem = head.len() - h_off;
+        if n <= h_rem {
+            h_off += n;
+        } else {
+            h_off = head.len();
+            b_off += n - h_rem;
+        }
+    }
+    Ok(())
 }
 
 /// The AppCache manifest: the tile's page opens offline (no payload yet) and starts the saved ELF.
 /// Its comment changes with the version and the page, so a new build's page is fetched again.
 fn appcache() -> String {
-    static HASH: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let hash = HASH.get_or_init(|| ui().into_iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)));
+    let hash = ui_hash();
     // A 404 entry fails the whole AppCache update: the icon is listed only when the bundle has it.
     let have = cfg!(feature = "self-copy") || Path::new(&format!("{}/icon0.png", crate::BUNDLE)).is_file();
     let icon = if have { "/app-icon.png\n" } else { "" };
@@ -756,6 +856,7 @@ fn change_settings(state: &State, what: &str, f: impl FnOnce(&mut Settings) -> b
 fn handle(state: &Arc<State>, mut conn: TcpStream, smp: bool) -> std::io::Result<()> {
     conn.set_read_timeout(Some(Duration::from_secs(5)))?;
     conn.set_write_timeout(Some(Duration::from_secs(10)))?;
+    let _ = conn.set_nodelay(true);
     let loopback = conn.peer_addr().map(|a| a.ip().is_loopback()).unwrap_or(false);
     let r = match read_request(&mut conn)? {
         Ok((head, _)) if smp && !smp_request(&head) => fail(404, libc::ENOENT, "unknown route").json(),
@@ -771,6 +872,7 @@ fn handle(state: &Arc<State>, mut conn: TcpStream, smp: bool) -> std::io::Result
         200 => "OK",
         202 => "Accepted",
         204 => "No Content",
+        304 => "Not Modified",
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
@@ -779,15 +881,17 @@ fn handle(state: &Arc<State>, mut conn: TcpStream, smp: bool) -> std::io::Result
         431 => "Request Header Fields Too Large",
         _ => "Error",
     };
+    let nobody = matches!(r.code, 204 | 304);
     let mut head = format!("HTTP/1.1 {} {reason}\r\nConnection: close\r\n", r.code);
-    if r.code != 204 {
+    if !nobody {
         head += &format!("Content-Type: {}\r\nContent-Length: {}\r\n", r.ctype, r.body.len());
     }
-    head += &format!("Cache-Control: {}\r\n\r\n", r.cache);
-    conn.write_all(head.as_bytes())?;
-    if r.code != 204 {
-        conn.write_all(&r.body)?;
+    if let Some(etag) = r.etag {
+        head += &format!("ETag: {etag}\r\n");
     }
+    head += &format!("Cache-Control: {}\r\n\r\n", r.cache);
+    let body = if nobody { &[][..] } else { &r.body[..] };
+    write_response_vectored(&mut conn, head.as_bytes(), body)?;
     conn.flush()
 }
 
@@ -857,10 +961,10 @@ fn route(state: &Arc<State>, head: &str, body: &[u8], loopback: bool) -> Reply {
     let target = parts.next().unwrap_or("");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     match (method, path) {
-        ("GET", "/") => cached(UI_TYPE, ui()),
+        ("GET", "/") => serve_root(head),
         ("GET", "/kraken.appcache") => cached("text/cache-manifest", appcache()),
         ("GET", "/app-icon.png") => crate::bundled("icon0.png").map_or_else(not_found, |b| cached("image/png", b)),
-        ("GET", "/api/state") => reply(200, "application/json", api_state(state)),
+        ("GET", "/api/state") => serve_state(state, query),
         ("GET", p) if p.starts_with("/api/sizes/") => sizes(state, &p["/api/sizes/".len()..]),
         ("POST", p) if p.starts_with("/api/sizes/") => duplicate_size(state, &p["/api/sizes/".len()..], body),
         ("GET", p) if p.starts_with("/api/report/") => report(state, &p["/api/report/".len()..]),
@@ -1298,7 +1402,7 @@ fn report_text(g: &Game, s: &Settings, ampr: &serde_json::Value, crash: Option<&
     out
 }
 
-fn api_state(state: &State) -> Vec<u8> {
+fn api_state(state: &State, include_log: bool) -> Vec<u8> {
     let settings = state.settings.lk().clone();
     let playgo_off = settings.add_emulators.then_some(settings.playgo_off.as_slice());
     let overlay_off = &settings.overlay_off;
@@ -1361,10 +1465,6 @@ fn api_state(state: &State) -> Vec<u8> {
         d
     }));
     let free = all.iter().find(|d| d.mount == "/data").map_or(0, |d| d.free);
-    let log = log_tail();
-    let log = String::from_utf8_lossy(&log);
-    let lines: Vec<&str> = log.lines().collect();
-    let tail = &lines[lines.len().saturating_sub(LOG_LINES)..];
     let mut running: Vec<String> = state.running.lk().iter().cloned().collect();
     running.sort();
     // A pass wins over the soft drain; "scan" left behind by a pass that ended early counts as idle.
@@ -1373,7 +1473,7 @@ fn api_state(state: &State) -> Vec<u8> {
         (("idle", ..), Some((d, t))) => ("check", d, t),
         (s, _) => s,
     };
-    let v = serde_json::json!({
+    let mut v = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "update": crate::update::available(),
         "busy": state.busy.load(Ordering::SeqCst),
@@ -1392,18 +1492,20 @@ fn api_state(state: &State) -> Vec<u8> {
             "low_space": state.low_space.load(Ordering::SeqCst),
             "ampr_present": Path::new(cache::AMPR_DIR).join("libSceAmpr.sprx").is_file(),
         },
-        "log": tail,
     });
+    if include_log {
+        let log = log_tail();
+        let log = String::from_utf8_lossy(&log);
+        let lines: Vec<&str> = log.lines().collect();
+        let tail = &lines[lines.len().saturating_sub(LOG_LINES)..];
+        v["log"] = serde_json::json!(tail);
+    }
     v.to_string().into_bytes()
 }
 
-/// Per game: [registered, mounted (/system_ex/app/<TID> is a mount point), source present], from
-/// one app.db read and one mount table for all of them.
-fn presence(games: &[Game]) -> Vec<[bool; 3]> {
-    let tids: Vec<&str> = games.iter().map(|g| g.src.title_id.as_str()).collect();
-    let registered = register::registered(&tids);
+fn load_mount_set() -> HashSet<String> {
     static FAILED: AtomicBool = AtomicBool::new(false);
-    let mounts: HashSet<String> = match mount_table() {
+    match mount_table() {
         Ok(m) => {
             FAILED.store(false, Ordering::Relaxed);
             m.into_iter().map(|(on, _, _)| on).collect()
@@ -1415,14 +1517,37 @@ fn presence(games: &[Game]) -> Vec<[bool; 3]> {
             }
             HashSet::new()
         }
-    };
+    }
+}
+
+/// Per game: [registered, mounted (/system_ex/app/<TID> is a mount point), source present].
+/// Uses per-title `statfs` (`register::statfs_of`, ~20 us/title) for small/typical libraries
+/// instead of a ~4.9 ms full `getfsstat` mount-table read on every poll. On the first non-ENOENT
+/// `statfs` error (#145) or when more than 64 non-PS4-pkg titles are queried, falls back once to
+/// `load_mount_set()` so at most one `getfsstat` runs per poll.
+fn presence(games: &[Game]) -> Vec<[bool; 3]> {
+    const MOUNT_TABLE_THRESHOLD: usize = 64;
+    let tids: Vec<&str> = games.iter().map(|g| g.src.title_id.as_str()).collect();
+    let registered = register::registered(&tids);
+    let non_ps4 = games.iter().filter(|g| g.src.kind != Kind::Ps4Pkg).count();
+    let mut mounts: Option<HashSet<String>> = (non_ps4 > MOUNT_TABLE_THRESHOLD).then(load_mount_set);
     games.iter().zip(registered).map(|(g, registered)| {
         let (tid, path) = (&g.src.title_id, g.src.path.exists());
         // A fake-installed PS4 title has no /system_ex/app stack.
         if g.src.kind == Kind::Ps4Pkg {
             return [crate::ps4fake::registered(tid), crate::ps4fake::mounted(tid), path];
         }
-        [registered, mounts.contains(&format!("/system_ex/app/{tid}")), path]
+        let target = format!("/system_ex/app/{tid}");
+        let mounted = if let Some(m) = &mounts {
+            m.contains(&target)
+        } else {
+            match register::statfs_of(&target) {
+                Ok((on, _)) => on == target,
+                Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR)) => false,
+                Err(_) => mounts.get_or_insert_with(load_mount_set).contains(&target),
+            }
+        };
+        [registered, mounted, path]
     }).collect()
 }
 
@@ -3133,4 +3258,94 @@ fn image(state: &State, tid: &str, names: &[&str]) -> Reply {
         return art(png);
     }
     not_found()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ui_reply_borrows_static_bytes_without_copying() {
+        let r = cached(UI_TYPE, ui());
+        assert_eq!(r.code, 200);
+        assert_eq!(r.cache, "no-cache");
+        match &r.body {
+            std::borrow::Cow::Borrowed(slice) => {
+                assert!(std::ptr::eq(slice.as_ptr(), ui().as_ptr()));
+                assert_eq!(slice.len(), ui().len());
+            }
+            std::borrow::Cow::Owned(_) => panic!("GET / must borrow static UI bytes without allocating"),
+        }
+    }
+
+    #[test]
+    fn if_none_match_and_query_flag_and_vectored_writer_work() {
+        let etag = ui_etag();
+        assert!(if_none_match(&format!("GET / HTTP/1.1\r\nIf-None-Match: {etag}\r\n"), etag));
+        assert!(if_none_match(&format!("GET / HTTP/1.1\r\nIf-None-Match: \"other\", W/{etag}\r\n"), etag));
+        assert!(if_none_match("GET / HTTP/1.1\r\nif-none-match: *\r\n", etag));
+        assert!(!if_none_match("GET / HTTP/1.1\r\nIf-None-Match: \"different\"\r\n", etag));
+
+        assert!(query_has_flag("nolog=1", "nolog"));
+        assert!(query_has_flag("a=0&nolog=true", "nolog"));
+        assert!(!query_has_flag("nolog=0", "nolog"));
+        assert!(!query_has_flag("", "nolog"));
+
+        struct ShortWriter { buf: Vec<u8>, max: usize, calls: usize }
+        impl Write for ShortWriter {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                let n = b.len().min(self.max);
+                self.buf.extend_from_slice(&b[..n]);
+                Ok(n)
+            }
+            fn write_vectored(&mut self, bufs: &[std::io::IoSlice<'_>]) -> std::io::Result<usize> {
+                self.calls += 1;
+                let mut left = self.max;
+                let mut wrote = 0;
+                for s in bufs {
+                    if left == 0 { break; }
+                    let n = s.len().min(left);
+                    self.buf.extend_from_slice(&s[..n]);
+                    wrote += n;
+                    left -= n;
+                }
+                Ok(wrote)
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+        let mut w1 = ShortWriter { buf: Vec::new(), max: 1024, calls: 0 };
+        write_response_vectored(&mut w1, b"HTTP/1.1 200 OK\r\n\r\n", b"{\"ok\":true}").unwrap();
+        assert_eq!(w1.calls, 1, "head and body must coalesce into one write_vectored call");
+        assert_eq!(w1.buf, b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
+
+        let mut w2 = ShortWriter { buf: Vec::new(), max: 7, calls: 0 };
+        write_response_vectored(&mut w2, b"HTTP/1.1 200 OK\r\n\r\n", b"{\"ok\":true}").unwrap();
+        assert_eq!(w2.buf, b"HTTP/1.1 200 OK\r\n\r\n{\"ok\":true}");
+    }
+
+    #[test]
+    fn route_serves_etag_304_and_state_nolog_flag() {
+        let state = State::new(Settings::default());
+
+        let r_root = serve_root("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
+        assert_eq!(r_root.code, 200);
+        let etag = r_root.etag.expect("GET / must set ETag");
+        assert!(!r_root.body.is_empty());
+
+        let r_304 = serve_root(&format!("GET / HTTP/1.1\r\nIf-None-Match: {etag}\r\n"));
+        assert_eq!(r_304.code, 304);
+        assert_eq!(r_304.etag, Some(etag));
+        assert!(r_304.body.is_empty());
+
+        let r_full = serve_state(&state, "");
+        assert_eq!(r_full.code, 200);
+        let full_json: serde_json::Value = serde_json::from_slice(&r_full.body).unwrap();
+        assert!(full_json.get("log").is_some(), "GET /api/state must keep log for API compatibility");
+
+        let r_nolog = serve_state(&state, "nolog=1");
+        assert_eq!(r_nolog.code, 200);
+        let nolog_json: serde_json::Value = serde_json::from_slice(&r_nolog.body).unwrap();
+        assert!(nolog_json.get("log").is_none(), "GET /api/state?nolog=1 must omit log");
+    }
 }

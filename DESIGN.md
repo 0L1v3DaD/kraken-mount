@@ -1429,12 +1429,12 @@ If a newer copy took the port meanwhile (it answers on 127.0.0.1:8097, or the bi
 second). An install running or queued does not keep it: its `/pkg` URL is on port 8097, which the other copy now
 answers, and two copies would scan at once. The install fails and its marker means not installed. `/api/quit` and
 `/api/self_update` still refuse during an install (`install::active()`).
-- `GET /` ui.html (the version and the texts of `locales/ui` filled in by `locales/build.py`; a `ps5/build.sh` build embeds it gzipped, feature `ui-gz`, and sends `Content-Encoding: gzip` to every client, no inflate fallback); `GET /app-icon.png` the app icon (`bundle/icon0.png`, read per request; 404 when missing);
+- `GET /` ui.html (the version and the texts of `locales/ui` filled in by `locales/build.py`; a `ps5/build.sh` build embeds it gzipped, feature `ui-gz`, and sends `Content-Encoding: gzip` to every client, no inflate fallback; emits a strong `ETag` derived from version + page FNV-1a hash and returns `304 Not Modified` on a matching `If-None-Match`); `GET /app-icon.png` the app icon (`bundle/icon0.png`, read per request; 404 when missing);
   `GET /kraken.appcache` the AppCache manifest (version + page hash; the page reloads itself on `updateready`, so a
   new build shows at once instead of on the next open). These three are `no-cache`, game art (`/icon/`, `/pic/`,
   asked for with `?v=<cache_built>`) is `max-age=2592000`, so the browser shows kept covers before the payload answers,
   the rest `no-store`.
-- `GET /api/state`:
+- `GET /api/state` (optional `?nolog=1` omits `log` for routine UI polling while the Log panel is closed; bare `/api/state` keeps `log`):
   `{version, update:{version:"<tag>", size}|null (the installable newer release found at start, see Self-update), busy, scan:{phase:"start"|"scan"|"check"|"idle", done, total} (what runs in the background, for the UI's status line: `start` = `fast_start` is mounting, games checked / the snapshot's ready games; `scan` = a pass runs (`busy`), titles processed / the pass's games, 0/0 during discovery; `check` = the soft drain walks and no pass runs, titles walked / walked + still queued, not shown while it waits for a game; `idle` = none, 0/0), scan_off, paused, waiting:"shadowmount"|null, running:[TID], install:{running, percent: 0..100|null, count: queue + installable + kept (the rail item)},
   games:[{title_id, title_name, version, path, kind:"pkg"|"folder"|"installed"|"ps4pkg" (a fake-installed PS4 base .pkg: `ps4: true`, FPKG badge, Play and Install work, `ng_off` null, `overlay_off` true), packing:"plain"|"zstd"|"lz4"|null (installed: null),
   drive, size, status:"pending"|"checking"|"building"|"ready"|"error"|"duplicate"|"package" (a PS4 base .pkg card, `install_only: true`), error, cache_size, cache_built, backport,
@@ -1442,7 +1442,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   crash: {at, process, status}|null (the last crash, from crashes.json, see Crash report; parsed again only when its inode, size or mtime changes),
   rebuild_queued: bool (a rebuild asked for, not started yet; the UI keeps Rebuild disabled through it and while the game is pending, checking or building),
   registered: bool (`register::registered`; for `ps4pkg` `ps4fake::registered`: staged param.json files and the TID in app.db's tbl_contentinfo, query cached while app.db's stamp holds, see Registered check),
-  mounted: bool (`/system_ex/app/<TID>` is a mount point, one mount table per request; for `ps4pkg` `ps4fake::mounted`), source_present: bool (the source path exists),
+  mounted: bool (`/system_ex/app/<TID>` is a mount point: per-title `register::statfs_of` when `<= 64` non-`ps4pkg` titles are queried, lazily falling back once per request to `mount_table()` on a non-`ENOENT`/`ENOTDIR` `statfs` error (#145) or for `> 64` titles; for `ps4pkg` `ps4fake::mounted`), source_present: bool (the source path exists),
   overlay_off: bool (listed in `overlay_off` and a folder or installed source),
   hidden: bool (the title is in `hidden_installed`; the UI leaves the row out of the Library),
   installed: bool (the title has an installed copy: on the installed row and on the sources it beat), installed_version: that copy's version|null,
@@ -1452,7 +1452,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   image: the `.exfat`/`.ffpkg`/`.ffpfs`/`.ffpfsc` file of an image game|null,
   retail: bool (only on the installed row of a retail install; 8 bytes of its app.pkg read per poll, ponytail)}],
 
-  drives:[{mount, label, kind, total, free, ejectable}], cache:{path, size (the sum of the per-title sizes, see Flow: Cache sizes), free, low_space, ampr_present}, log:[last 100 lines of the last 64 KiB]}`
+  drives:[{mount, label, kind, total, free, ejectable}], cache:{path, size (the sum of the per-title sizes, see Flow: Cache sizes), free, low_space, ampr_present}, log:[last 100 lines of the last 64 KiB; omitted when `?nolog=1`]}`
 - `GET /api/report/<TID>` -> plain text for an issue: Kraken Mount version, a firmware line to fill in,
   the game (name, title id, version, source, kind, drive, status and error; the image file of an image game), ampr-emu-ng (`/api/ampr`
   kind and version), the PlayGo stub (on, off, or not added), the last crash, and the last 40 lines of
