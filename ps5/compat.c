@@ -63,10 +63,9 @@ static void km_spin_sleep_1ms(void) {
 #endif
 }
 
-/* Separate 64-byte cache lines eliminate false sharing between km_kproc_lock and km_krw_lock
- * on AMD Zen 2 CCX caches. TTAS + truncated exponential PAUSE backoff (Dice & Kogan
- * arXiv:2003.05025, arXiv:2511.14608; Skazhenik et al. arXiv:2512.08563) keeps contended
- * waiters on read-only shared loads instead of firing futile RFO CAS invalidations. */
+/* Separate 64-byte cache lines eliminate false sharing between km_kproc_lock and km_krw_lock.
+ * TTAS with truncated exponential PAUSE backoff keeps contended waiters on shared reads
+ * instead of hammering the cache line with failing CAS invalidations. */
 struct km_cacheline_lock {
     _Alignas(64) unsigned int state;
 };
@@ -79,31 +78,36 @@ static void km_cpu_relax(void) {
 #endif
 }
 
+static void km_atomic_backoff(unsigned int *spins, unsigned int *backoff) {
+    if (*spins < 2000u) {
+        (*spins)++;
+        for (unsigned int i = 0; i < *backoff; i++) {
+            km_cpu_relax();
+        }
+        if (*backoff < 64u) {
+            *backoff <<= 1;
+        }
+    } else {
+        km_spin_sleep_1ms();
+    }
+}
+
 static void km_atomic_lock(unsigned int *slot) {
     unsigned int expected = 0;
-    if (__atomic_compare_exchange_n(slot, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+    if (__atomic_compare_exchange_n(slot, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
         return;
     }
     unsigned int spins = 0;
     unsigned int backoff = 1u;
     for (;;) {
         while (__atomic_load_n(slot, __ATOMIC_RELAXED) != 0u) {
-            if (spins < 2000u) {
-                spins++;
-                for (unsigned int i = 0; i < backoff; i++) {
-                    km_cpu_relax();
-                }
-                if (backoff < 64u) {
-                    backoff <<= 1;
-                }
-            } else {
-                km_spin_sleep_1ms();
-            }
+            km_atomic_backoff(&spins, &backoff);
         }
         expected = 0;
-        if (__atomic_compare_exchange_n(slot, &expected, 1u, 1, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        if (__atomic_compare_exchange_n(slot, &expected, 1u, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
             return;
         }
+        km_atomic_backoff(&spins, &backoff);
     }
 }
 
