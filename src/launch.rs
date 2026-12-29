@@ -517,7 +517,7 @@ impl Session {
         for (pid, status, at) in &self.exits {
             let when = format!("{} ms after exit", now.saturating_sub(*at));
             if !crate::crash::check(&self.tid, *pid, status, &when) && status.starts_with("killed") {
-                tlog!("{} pid={pid} {status}; no crash dump in {} {when}", self.tid, crate::crash::DIR);
+                tlog!("{} pid={pid} {status}; no crash dump saved from {} {when}", self.tid, crate::crash::DIR);
             }
         }
     }
