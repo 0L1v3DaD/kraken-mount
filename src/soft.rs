@@ -23,13 +23,17 @@ const SOFT_BATCH: usize = 4;
 /// ponytail: a game launched before its soft walk runs with the modes the last run left; files added while the
 /// payload was off (FTP) may be unreadable for it until the walk after it exits.
 pub fn access(src: &Source, soft: bool) {
+    if !soft {
+        SOFT.lock().unwrap().retain(|j| j.0 != src.title_id);
+        cache::fix_access(src);
+        // Stop or rest mode may have cut the walk short: queued, the drain walks it again after wake.
+        if !shutdown::stopping() {
+            return;
+        }
+    }
     let mut q = SOFT.lock().unwrap();
     q.retain(|j| j.0 != src.title_id);
-    if soft {
-        return q.push((src.title_id.clone(), Some(src.clone())));
-    }
-    drop(q);
-    cache::fix_access(src);
+    q.push((src.title_id.clone(), Some(src.clone())));
 }
 
 /// The next batch: up to `max` queued titles that do not run. A walk whose source left the library or moved is dropped.
@@ -66,7 +70,8 @@ pub fn queue_sizes(state: &State) {
 /// The soft pass: a background thread walks the queue in batches of `SOFT_BATCH` parallel walks until it is empty.
 /// `state.work` is held per batch only, so UI actions and the next pass wait one batch at most. Waits while a game
 /// runs or a self-update is on its way, ends on a stop; a running homebrew's title stays queued for a later drain.
-/// ponytail: a batch is not interrupted, so a game launched during it shares the disk until the batch ends.
+/// A batch cut short by Stop or rest mode goes back to the queue, its sizes dropped.
+/// ponytail: a batch is not interrupted for a game, so one launched during it shares the disk until the batch ends.
 pub fn drain(state: &std::sync::Arc<State>) {
     queue_sizes(state);
     if SOFT.lock().unwrap().is_empty() || DRAINING.swap(true, Ordering::SeqCst) {
@@ -108,10 +113,18 @@ pub fn drain(state: &std::sync::Arc<State>) {
                     if let Some(src) = src {
                         cache::fix_access(src);
                     }
-                    cache::size(tid)
+                    if shutdown::stopping() { 0 } else { cache::size(tid) }
                 })).collect();
                 walks.into_iter().map(|w| w.join().unwrap_or(0)).collect()
             });
+            if shutdown::stopping() {
+                for job in batch {
+                    if !queued(&job.0) {
+                        SOFT.lock().unwrap().push(job);
+                    }
+                }
+                continue;
+            }
             for ((tid, _), size) in batch.iter().zip(sizes) {
                 state.set_size(tid, size);
             }

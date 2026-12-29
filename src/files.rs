@@ -63,12 +63,24 @@ fn root_of(p: &Path) -> Option<PathBuf> {
     roots().into_iter().find(|r| p.starts_with(r))
 }
 
+/// The console's installed games, shown and copied from with `files_installed`; never written to.
+const APP_DIRS: [&str; 3] = ["/user/app", "/mnt/ext0/user/app", "/mnt/ext1/user/app"];
+
+/// An [`APP_DIRS`] folder or a plain path below one.
+fn app_dir(p: &Path) -> bool {
+    p.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_))) && APP_DIRS.iter().any(|d| p.starts_with(d))
+}
+
 /// Why `p` must not be touched, else None. `change`: deleted or moved (a path at, inside or above
 /// `protected` is refused); otherwise it is written to (only at or inside `protected` is refused).
 /// `protected`: Kraken Mount's mounts and games, built by web.rs.
 fn rule(p: &Path, change: bool, protected: &[PathBuf]) -> Option<String> {
     if !p.is_absolute() || p.components().any(|c| !matches!(c, Component::RootDir | Component::Normal(_))) {
         return Some(format!("{}: not a plain absolute path", p.display()));
+    }
+    let console = || Some(format!("{} belongs to the console (installed games), which is read only", p.display()));
+    if p.starts_with("/user/app") {
+        return console();
     }
     let Some(root) = root_of(p) else {
         return Some(format!("{} is outside the drives (/data, /mnt/usbN, /mnt/extN)", p.display()));
@@ -82,7 +94,7 @@ fn rule(p: &Path, change: bool, protected: &[PathBuf]) -> Option<String> {
     }
     // The console's own tree on extended storage (installed games, patches, saves).
     if root.to_string_lossy().starts_with("/mnt/ext") && rel.starts_with("user") {
-        return Some(format!("{} belongs to the console (installed games), which is read only", p.display()));
+        return console();
     }
     protected.iter().find(|k| p.starts_with(k) || (change && k.starts_with(p))).map(|k| {
         format!("{} is, or holds, {}, which Kraken Mount has mounted or serves (use the game's own Delete)", p.display(), k.display())
@@ -194,9 +206,13 @@ fn mount_inside(dir: &Path, dev: u64) -> io::Result<Option<PathBuf>> {
 
 /// `path` as a file or folder that exists, no link: its real path and whether it is a folder. With
 /// `change` it is also no drive or volume root, holds no mount, and is none of ShadowMount+'s.
-fn check(path: &str, change: bool, verb: &str, protected: &[PathBuf]) -> Result<(PathBuf, bool), Fail> {
+/// `apps`: a source that is only read may also be in an [`app_dir`].
+fn check(path: &str, change: bool, verb: &str, protected: &[PathBuf], apps: bool) -> Result<(PathBuf, bool), Fail> {
     let p = PathBuf::from(path);
-    if let Some(m) = rule(&p, change, protected) {
+    // An unplugged /mnt/extN is a folder on the system disk: `rule` refuses it.
+    let app = |p: &Path| app_dir(p) && root_of(p).is_none_or(|r| crate::storage::is_mounted(&r.to_string_lossy()));
+    let bar = |p: &Path| if apps && !change && app(p) { None } else { rule(p, change, protected) };
+    if let Some(m) = bar(&p) {
         return Err(refuse(m));
     }
     let meta = fs::symlink_metadata(&p).map_err(|e| lookup_fail(&e, path))?;
@@ -207,7 +223,7 @@ fn check(path: &str, change: bool, verb: &str, protected: &[PathBuf]) -> Result<
         return Err(refuse(format!("{path} is not a file or folder")));
     }
     let real = p.canonicalize().map_err(|e| fail(&e, path))?;
-    if let Some(m) = rule(&real, change, protected) {
+    if let Some(m) = bar(&real) {
         return Err(refuse(m));
     }
     let dir = meta.is_dir();
@@ -303,7 +319,7 @@ fn clash(from: &Path, f: &fs::FileType, to: &Path, t: &fs::FileType) -> Option<S
 
 /// A replaced file is deleted in effect: refused as a delete is.
 fn replace_refusal(p: &Path, protected: &[PathBuf]) -> Result<(), Fail> {
-    check(&p.to_string_lossy(), true, "replace", protected).map(|_| ())
+    check(&p.to_string_lossy(), true, "replace", protected, false).map(|_| ())
 }
 
 /// Plans `from` onto the existing `to`: a file over a file, a folder merged. Every refusal comes
@@ -524,12 +540,18 @@ fn vrename(path: &str, name: &str, guard: &[PathBuf]) -> Result<PathBuf, Fail> {
 /// The Files tab's listing: `path` empty = the drives, else a folder at or inside one (a port of
 /// listing::list_dir: folders first, then by name; names that are not UTF-8 left out). `mounted`: at a
 /// `protected` path, or an image ShadowMount+ has mounted (listing.rs smp_marked; links never marked).
-pub fn list(path: &str, protected: &[PathBuf]) -> Result<Value, Fail> {
+/// `apps` (`files_installed`): the drives include /user/app, and an [`app_dir`] is `readonly`.
+pub fn list(path: &str, protected: &[PathBuf], apps: bool) -> Result<Value, Fail> {
     if path.is_empty() {
         let mut entries: Vec<Value> = crate::storage::drives().iter().map(|d| json!({
             "name": d.label, "path": d.mount, "dir": true, "size": null, "mtime": null, "link": false,
             "image": false, "mounted": false, "total": d.total, "free": d.free,
         })).collect();
+        if apps && Path::new(APP_DIRS[0]).is_dir() {
+            let at = entries.iter().position(|e| e["path"] == "/data").map_or(0, |i| i + 1);
+            entries.insert(at, json!({"name": APP_DIRS[0], "path": APP_DIRS[0], "dir": true, "size": null, "mtime": null,
+                "link": false, "image": false, "mounted": false, "readonly": true}));
+        }
         // NTFS volumes and the network storages online now, with their own fields (kind, protocol, writable, ...).
         entries.extend(crate::netfs::store::drives().into_iter().filter(|d| d["kind"] == "ntfs" || d["online"] == true).map(|d| {
             let mut v = json!({"name": d["label"], "path": d["mount"], "dir": true, "size": null, "mtime": null, "link": false,
@@ -549,9 +571,15 @@ pub fn list(path: &str, protected: &[PathBuf]) -> Result<Value, Fail> {
         return Err((400, "path: expected a plain absolute path".into()));
     }
     let real = dir.canonicalize().map_err(|e| lookup_fail(&e, path))?;
-    let Some(root) = root_of(&real) else { return Err((403, format!("{path} is outside the drives"))) };
-    if !crate::storage::is_mounted(&root.to_string_lossy()) {
-        return Err((404, format!("{path}: no drive is mounted at {}", root.display())));
+    // Also as typed: a link inside an app folder is refused for writes by its path.
+    let readonly = apps && (app_dir(&real) || app_dir(&dir));
+    let root = root_of(&real);
+    match &root {
+        Some(r) if !crate::storage::is_mounted(&r.to_string_lossy()) => {
+            return Err((404, format!("{path}: no drive is mounted at {}", r.display())));
+        }
+        None if !(apps && app_dir(&real)) => return Err((403, format!("{path} is outside the drives"))),
+        _ => {}
     }
     let rd = fs::read_dir(&real).map_err(|e| fail(&e, path))?;
     let (mut entries, mut truncated) = (Vec::new(), false);
@@ -581,9 +609,13 @@ pub fn list(path: &str, protected: &[PathBuf]) -> Result<Value, Fail> {
         "mounted": protected.iter().any(|k| *k == full || *k == real.join(&name)) || (!link && !m.is_dir() && smp_held(&name)),
     })).collect();
     // ponytail: "" (the drives) above a drive, else the folder above as typed.
-    let parent = if real == root { String::new() } else { dir.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() };
+    let parent = if root.as_ref() == Some(&real) || (apps && real == Path::new(APP_DIRS[0])) { String::new() } else { dir.parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default() };
     let (free, total) = crate::storage::space(&real).unzip();
-    Ok(json!({"path": path, "parent": parent, "entries": entries, "truncated": truncated, "free": free, "total": total}))
+    let mut v = json!({"path": path, "parent": parent, "entries": entries, "truncated": truncated, "free": free, "total": total});
+    if readonly {
+        v["readonly"] = true.into();
+    }
+    Ok(v)
 }
 
 /// The path and, when it resolves, where it leads (a symlink can point onto a drive): what eject_guard checks.
@@ -638,7 +670,7 @@ pub fn rename(path: &str, name: &str, protected: &[PathBuf]) -> Result<(), Fail>
     let guard = job_guard(protected);
     let to = Path::new(path).parent().unwrap_or(Path::new("/")).join(name);
     let to = to.to_string_lossy();
-    let r = if crate::netfs::is_virtual(path) { vrename(path, name, &guard) } else { plan("move", path, &to, false, &guard).and_then(|p| match p {
+    let r = if crate::netfs::is_virtual(path) { vrename(path, name, &guard) } else { plan("move", path, &to, false, &guard, false).and_then(|p| match p {
         Plan::Move(from, to, way) => move_now(&from, &to, &way).map(|_| to).map_err(|e| {
             (if e.kind() == ErrorKind::AlreadyExists { 409 } else { 500 }, format!("renaming {path} to {name}: {e}"))
         }),
@@ -788,7 +820,8 @@ fn copy_file(src: &Path, dst: &Path) -> io::Result<()> {
     with(|j| j.current = src.to_string_lossy().into_owned());
     let mut r = File::open(src).map_err(at(src))?;
     // The source's mode: an eboot.bin that loses its exec bit fails to spawn (errno 13).
-    let mode = r.metadata().map_err(at(src))?.mode() & 0o7777;
+    // The console's own files may be read only or private: their copies get 0777, as unpack's.
+    let mode = if app_dir(src) { 0o777 } else { r.metadata().map_err(at(src))?.mode() & 0o7777 };
     let mut w = std::os::unix::fs::OpenOptionsExt::mode(fs::OpenOptions::new().write(true).create_new(true), mode)
         .open(dst).map_err(at(dst))?;
     let mut buf = vec![0u8; CHUNK];
@@ -1234,7 +1267,8 @@ fn cleanup(p: &Path) {
 
 /// Checks, then starts `op` (copy | move | unpack | delete) on a thread; `done` runs when it ends.
 /// `replace`: copy and move go over a target of the same kind (a file replaced, a folder merged).
-pub fn start(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf], done: impl FnOnce() + Send + 'static) -> Result<(), Fail> {
+/// `apps` (`files_installed`): copy and unpack also read from an [`app_dir`].
+pub fn start(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf], apps: bool, done: impl FnOnce() + Send + 'static) -> Result<(), Fail> {
     let op: &'static str = match op {
         "copy" => "copy",
         "move" => "move",
@@ -1260,7 +1294,7 @@ pub fn start(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf
     };
     // Cleared here, not after the plan: a Stop during a long plan still stops the job.
     CANCEL.store(false, Ordering::SeqCst);
-    let plan = plan(op, from, to, replace, protected).inspect_err(|(code, m)| {
+    let plan = plan(op, from, to, replace, protected, apps).inspect_err(|(code, m)| {
         log!("files: {op} {from} -> {to} refused ({code}): {m}");
         *job() = prev;
     })?;
@@ -1303,16 +1337,16 @@ pub fn start(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf
 }
 
 /// The checks of one operation, all before anything changes. `replace`: see [`start`].
-fn plan(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf]) -> Result<Plan, Fail> {
+fn plan(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf], apps: bool) -> Result<Plan, Fail> {
     if crate::netfs::is_virtual(from) || crate::netfs::is_virtual(to) {
-        return plan_net(op, from, to, replace, protected);
+        return plan_net(op, from, to, replace, protected, apps);
     }
     match op {
-        "delete" => Ok(Plan::Delete(check(from, true, "delete", protected)?.0)),
+        "delete" => Ok(Plan::Delete(check(from, true, "delete", protected, false)?.0)),
         "copy" | "move" | "unpack" => {
             let change = op == "move";
             // Reading a game Kraken Mount serves is fine; only a move changes the source.
-            let (src, dir) = check(from, change, op, if change { protected } else { &[] })?;
+            let (src, dir) = check(from, change, op, if change { protected } else { &[] }, apps)?;
             let (parent, dst) = if op == "unpack" { target(to, protected)? } else { place(to, protected)? };
             if dst.starts_with(&src) {
                 return Err(refuse(format!("{from} can't go into itself ({to})")));
@@ -1351,13 +1385,13 @@ fn plan(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf]) ->
 
 /// [`plan`] with a side on a network or NTFS drive; the local side keeps every check of its own.
 /// One storage moves by netfs::rename, anything else is a copy (then a delete for a move).
-fn plan_net(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf]) -> Result<Plan, Fail> {
+fn plan_net(op: &str, from: &str, to: &str, replace: bool, protected: &[PathBuf], apps: bool) -> Result<Plan, Fail> {
     let local = |p: &str| !crate::netfs::is_virtual(p);
     if op == "unpack" {
         return Err(refuse("unpacking works only from and to the console's own drives (not NTFS or network ones): copy the image there first"));
     }
     let change = op != "copy";
-    let src = if local(from) { check(from, change, op, if change { protected } else { &[] })?.0 } else { vcheck(from, change)? };
+    let src = if local(from) { check(from, change, op, if change { protected } else { &[] }, apps)?.0 } else { vcheck(from, change)? };
     if !local(from) && change {
         vguard(&src, true, protected)?;
     }

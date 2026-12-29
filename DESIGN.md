@@ -221,6 +221,7 @@ A flat TOML subset: `key = value` with strings, `true`/`false`, integers and arr
 | `ampr_installed` | false | installed games run through ampr-emu-ng (per title: `Settings::ng_installed`, the title's `ampr_installed_on`/`ampr_installed_off` entry, else this). An internal debug FPKG install (`/user/app/<TID>/app.pkg` whose first 8 bytes read as a debug header, `installed::debug_of`; a pass that cannot read them keeps the kind of the cache's stamp, so one bad read never flips the title and rebuilds it; `install::enqueue` refuses its `app.pkg` (409, already installed)) is then a pkg source (`scan::installed_pkg`, see Installed games): ng's pkg mode from its `app.pkg`, our cache mounted at `/system_ex/app/<TID>`, the console's registration kept; a switch rebuilds its cache (stamp `kind` changes). A retail or extended-storage install stays native and gets `/data/krakenmount/ampr/*` on top of its fakelib; off: none copied and the system's `libSceAmpr.sprx` runs: the backport's is dropped from the cache `fakelib/` (ampr state `"drop"`, SMP removes it from an installed PPR package's backport fakelib), and the install's own copy in `/app0` is hidden at launch by an NSFS redirect (see Launch). `inject_ampr` stays folder-only, a Kraken-mounted pkg always gets ng (a change only refreshes `fakelib/`). An internal debug FPKG install whose `app.pkg` carries its own ampr emulator (`libSceAmpr.sprx`, any case, in its `fakelib/` or `fakelib2/`: `cache::pkg_own_ampr`, memoized by size and mtime in `scan::own_ampr`; an unreadable one keeps the cache stamp's kind, as `debug_of`) is a pkg source whatever this says: on the console's AMPR it hangs the console (The Quarry, even with every fakelib file redirected to the system's) |
 | `ampr_installed_on`, `ampr_installed_off` | [] | arrays of title ids that override `ampr_installed` for one installed game (on wins when listed in both). Per game from `POST /api/ng/<TID>`: the global value clears the title's entry |
 | `install_delete_source` | false | delete the source `.pkg` once the console reports its install done (the checks of `/api/delete`'s source delete: inside a scan root, no symlink, a `.pkg`); the Install screen's checkbox and a Settings switch |
+| `files_installed` | false | the Files tab shows the installed games folder `/user/app` under `/data`, and copy and unpack read from it and from `/mnt/extN/user/app`; nothing there is ever changed (see Files). Read per request |
 | `add_emulators` | true | add the bundled DLC (dlc_emu) and PlayGo (pgo_stub) emulators to a game's fakelib when it needs them and ships none (a change only refreshes `fakelib/`) |
 | `playgo_off` | [] | array of title ids (`playgo_off = ["PPSA01556"]`) that get no bundled PlayGo stub: pgo_stub is neither added nor upgraded, a `libScePlayGo.sprx` the game or backport ships stays as shipped; the dlc_emu set is unaffected. Per game from the UI (`POST /api/playgo/<TID>`); a change only refreshes `fakelib/` |
 | `overlay_off` | [] | array of title ids whose cache gets an empty `fakelib/`, so launch mounts no overlay: not the game's or backport's fakelib, not ampr-emu-ng, not the emulators; the launch watcher then mounts nothing in its sandbox but the read-only fonts (no `/data`, USB or writable `/app0`; any other empty `fakelib/` gets them, see Launch): the title runs as registered; an installed title's backport redirects into `/app0` still apply (see Launch). Folder and installed games only: a Kraken-mounted pkg needs ampr-emu-ng's pkg mode, so the web refuses it for a pkg (409) and a pkg source of a listed title keeps its fakelib. Set only by launchers (`/api/v1/games/fakelib`, e.g. Playden for its titles): the game sheet has no switch; a change only refreshes `fakelib/` |
@@ -234,8 +235,8 @@ A flat TOML subset: `key = value` with strings, `true`/`false`, integers and arr
 | `auto_remove_missing` | true | remove a title from the home screen when its source stays missing for `auto_remove_delay_seconds` (the cache stays; see Flow) |
 | `auto_remove_delay_seconds` | 300 | how long a source must stay missing before `auto_remove_missing` removes its title (1..86400) |
 | `notify` | true | system toasts |
-| `log` | true | write `/data/krakenmount/kraken.log` (stdout always gets the lines) |
-| `debug` | false | klog capture to `/data/krakenmount/klog.txt` and the `/file/data/...` route |
+| `log` | true | write `/data/krakenmount/kraken.log` (stdout always gets the lines); lines logged in rest mode are written after wake |
+| `debug` | false | klog capture to `/data/krakenmount/klog.txt` (writes nothing during rest mode, goes on after wake) and the `/file/data/...` route |
 | `web_ui` | "all" | who reaches the web UI on port 8097: `all` (every host), `loopback` (127.0.0.1 only: the console's browser and the tile). Read at start; see Web API |
 | `ui_theme` | "dark" | web UI theme: `dark` or `light` |
 | `ui_scheme` | "abyss" | web UI color scheme: `abyss`, `ember`, `moss`, `cobalt`, `dusk`, `rose`, `sand`, `volt` or `mono` (the last six ported from ps5-dump-forge); Settings shows each as a dot of its accent |
@@ -303,7 +304,8 @@ until the manifest changes). Toasts follow the console language, not `ui_lang`.
   USB). `.built` (written before `.done`) lists what the build created; a rebuild removes only those
   paths (a dir only once empty), so files the game wrote stay, then leaves `.built` empty (never deleted, so a
   failed or cut-off build is not taken for an older one). `.done` goes first, so a clear cut off midway is never
-  fresh. A failed build removes what it wrote (nothing when clearing the old build failed). Only a missing
+  fresh. A failed build removes what it wrote (nothing when clearing the old build failed). Stop or rest mode ends a build or a fakelib refresh
+  within one 4 MiB step as a failure; the pass after wake does it again. A refresh first drops `ampr` from `.ampr`, so one cut off midway never looks fresh. Only a missing
   `.built` (older build) empties the cache; an unreadable one fails the build, invalid UTF-8 is read lossily.
   A rebuild keeps `.ampr` even when `.built` lists it (`clear_build` skips it): `compose_fakelib` reads its playgo
   memo and the unmounted `emus` fallback, then rewrites it. Only Purge or an older cache without `.built` removes it.
@@ -422,7 +424,8 @@ fresh (`Fresh::Fresh`, not a fakelib refresh, not forced) and which only gets it
 is queued instead (the soft pass): at the end of each pass `soft::drain` starts one background thread (never two) that walks the queue in
 batches of up to 4 titles at once (`SOFT_BATCH`, parallel walks), batch after batch until the queue is empty, without waiting for
 `scan_interval_seconds`: `fix_access`, then `cache::size`. It takes `state.work` for one batch only, so a UI action or the loop's next
-pass waits one batch at most. Between batches it ends on a stop and waits (2 s poll) while a game runs or scanning is off; a batch is not interrupted. A
+pass waits one batch at most. Between batches it ends on a stop and waits (2 s poll) while a game runs or scanning is off; a batch is not interrupted for a game. Stop or
+rest mode cuts a walk short: the title goes back to the queue (an inline walk too) and no size of that batch is stored. A
 running title is never walked (a homebrew's stays queued for a later drain), a queued walk whose source left the library or moved is
 dropped (a moved one was walked by the relink), a rebuild takes its title out of the queue. When it ends: `soft pass: N titles in X ms`
 (walk time only). ponytail: a game launched before its soft walk runs with the modes the
@@ -470,6 +473,7 @@ written through `.tmp` + rename, and a missing, corrupt or foreign one only mean
   Only good reads are stored (a bad package or image, or an OS error, is read again once per start). The stored names are in the console's title
   language: another language drops the file. Past 4096 entries a save drops those not used this run. A non-UTF-8 path is not stored.
   An image's stored probe is still checked by `image::ensure` (the mounted folder must be a game folder).
+  A scan cut short by Stop or rest mode returns early, writes no memo and logs no source errors; the loop drops its result.
 - `last_pass.json`: after each full pass (not one cut short by a game start or a stop) the pass's `games`, `duplicates`, `packages` and the
   title ids in the registered set. At start, before the first pass, `fast_start` reads it when its `key` (format, payload version,
   title language, `scan_paths`, `scan_depth`, `backports`) is the current one and
@@ -920,9 +924,14 @@ Changes only on `/data`, `/mnt/usbN` and `/mnt/extN` (listing too), and only whi
 unplugged `/mnt/usbN` is a folder on the system disk); one entry at a time, no include/exclude here. NTFS volumes and
 network storages (`ntfs://`, `net://`) are served too: see "Network storages and NTFS" for their rules.
 A target that exists is refused (`already exists; nothing is replaced`) unless the job asks `replace`.
+With `files_installed` the system app folders (`/user/app`, `/mnt/ext0|1/user/app` and below, `app_dir`) are read
+only sources: the drives list gets a `/user/app` row right after `/data` (when it is a folder),
+a listing of such a folder says `readonly`, `/user/app`'s parent is the drives, and copy and unpack accept a `from`
+there (the path as given and its real path are each in such a folder or pass `rule`). Every change there stays
+refused. A file copied from there gets mode 0777, as an unpacked one.
 
 - Refused for every change (`rule`, `check`, `target`): a path that is not plain absolute (`..`), outside those
-  drives, a drive root, a link, a file that is neither file nor folder, `/mnt/extN/user` (installed games),
+  drives, a drive root, a link, a file that is neither file nor folder, `/user/app` and `/mnt/extN/user` (installed games),
   the root of a volume (its device differs from
   its parent's), a folder with another volume mounted inside (`mount_inside`, as `remove_dir_all` would empty
   it), an image or folder holding an image ShadowMount+ has mounted (`/mnt/shadowmnt`, fails closed).
@@ -951,7 +960,7 @@ A target that exists is refused (`already exists; nothing is replaced`) unless t
   (not a link) whose ShadowMount+ stem is mounted (every image when its mounts can't be read).
 - Copy: regular files and folders, links and special files skipped; free space checked; files made with O_EXCL and
   folders with mkdir, so a target that appeared is never written into; a failed or stopped copy removes what it
-  made, never what was there. A copied file keeps its source's mode. Unpack: the image (`.exfat`, `.ffpkg`, `.ffpfs`,
+  made, never what was there. A copied file keeps its source's mode (0777 from an app folder). Unpack: the image (`.exfat`, `.ffpkg`, `.ffpfs`,
   `.ffpfsc`, PS4 `.pkg`) is read by the same readers as `image/probe.rs` (no attach, no mount) into a new folder, 4 MiB
   reads, files 0777 (an `eboot.bin` without the exec bit fails to spawn, errno 13), a path that leaves the folder
   refused; a failed or stopped unpack removes the folder it made.
@@ -1050,7 +1059,10 @@ package scan use; a local absolute path goes to std::fs through the same calls.
 - `install::hold_drive` holds one drive at a time (USB eject, NTFS eject, Forget, edit): a second hold is refused (409).
 
 ## Shutdown (`src/shutdown.rs`, port of SMP `sm_shellcore_flags.c` + the `main.c` teardown)
-- Trigger: a thread started before the scan loop opens the event flag `SceSystemStateMgrInfo`
+- While start-up waits for ShadowMount+ (`State::waiting`), its `/system_ex/app` mounts look like ours: a rest-mode or shutdown edge
+  then kills no game and releases no mount (the flags, the Files job and the NTFS volumes are handled as usual). Start-up does not go on
+  while `stopping()`.
+- Trigger: a thread started before that wait opens the event flag `SceSystemStateMgrInfo`
   (`sceKernelOpenEventFlag`) and polls it every 100 ms (`sceKernelPollEventFlag`, all bits, OR); state = pattern
   & 0xFFFF. Entering `SHUTDOWN_ON_GOING` (100) logs the line and runs `release_all` once, then the thread ends.
   The flag not opening is logged once and the thread ends (no shutdown handling, nothing else changes).
@@ -1065,7 +1077,13 @@ package scan use; a local absolute path goes to std::fs through the same calls.
   or whose PFS the system still holds is retried every second for `SLEEP_EXIT_TIMEOUT`, then stays and is logged) and `image::release_unused` keeping every
   image mount whose image file is not on an ejectable drive (an inner image followed up to its container). While
   asleep: a queued install does not start (polled each second), `get_retry` (ng update, self-update check) waits,
-  and the auto-remove timers are cleared each second, so they restart at wake. The return to `WORKING` (1000)
+  and the auto-remove timers are cleared each second, so they restart at wake. All other work freezes too, so nothing is written to `/data`
+  while the kernel suspends its disk threads: a cache build, access walk or scan ends early (it holds files on a drive that may be released),
+  the fan thread reads no sensor and writes nothing, the install poll calls no installer and its time limits restart, a waiting install does not start, staging and PS4 install files stop
+  between two files (the rebuild is forced again after the wake), a downloaded ng update and a snd0info write to app.db wait (`shutdown::wait_awake`), sandbox drive aliases
+  are not synced, Dump Forge sessions get no keepalive, the klog capture waits, and from the end of the release `log!` lines stay in memory
+  (`sys::LOG_HOLD`, with their own time stamps) until rest mode is over, a console shutdown begins or the payload panics. Still running: the
+  poll below and the launch watcher, since a game's sandbox mounts must go at its exit. The return to `WORKING` (1000)
   while asleep starts a 10 s grace (SMP `RUNTIME_RESUME_GRACE_US`; a new sleep edge in it cancels it); then the
   flag clears, `launch::log_rest_mode(false)`, the scan loop is woken and its next pass mounts images, stacks and
   fake installs back through the normal path. The poll stays every 100 ms (SMP slows to 500 ms asleep).
@@ -1102,7 +1120,7 @@ pub fn strs(v: &serde_json::Value, n: usize) -> Option<Vec<String>>; pub fn hex(
 pub const CONFIG_PATH: &str = "/data/krakenmount/config.toml";
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings { pub scan_paths: Vec<String>, pub exclude: Vec<String>, pub include: Vec<String>, pub inject_ampr: bool,
-  pub ampr_installed: bool, pub ampr_installed_on: Vec<String>, pub ampr_installed_off: Vec<String>, pub install_delete_source: bool, pub add_emulators: bool,
+  pub ampr_installed: bool, pub ampr_installed_on: Vec<String>, pub ampr_installed_off: Vec<String>, pub install_delete_source: bool, pub files_installed: bool, pub add_emulators: bool,
   pub playgo_off: Vec<String>, pub overlay_off: Vec<String>, pub ampr_off: Vec<String>, pub ampr_auto_update: bool,
   pub backports: bool, pub scan_interval_secs: u64, pub stability_wait_secs: u64, pub scan_depth: u8, pub low_space_gb: u64,
   pub auto_remove_missing: bool, pub auto_remove_delay_secs: u64, pub notify: bool, pub log: bool, pub debug: bool, pub web_ui: String,
@@ -1320,6 +1338,8 @@ pub fn send_to_elfldr(b: &[u8]) -> Result<(), (u16, String)>; // an ELF to 127.0
 // shutdown.rs (see Shutdown)
 pub static STOPPING: AtomicBool; pub fn stopping() -> bool; // set by release_all (or sleeping, or web::rest_closed): the scan loop stops
 pub fn sleeping() -> bool;                       // rest mode, to the end of the wake grace
+pub fn resting() -> bool;                        // sleeping, or the web port not bound again yet
+pub fn wait_awake();                             // returns once not resting (background threads)
 pub fn spawn(state: Arc<State>);                 // the SceSystemStateMgrInfo watch thread
 pub fn release_all(state: &State);               // title stacks, then images; also /api/quit body "shutdown"
 
@@ -1510,11 +1530,12 @@ answers, and two copies would scan at once. The install fails and its marker mea
 - Files tab (`src/files.rs`; every one is reachable from the LAN, like the rest): `POST /api/files/list` (body a
   folder, empty = the drives) -> `{path, parent, free, total, entries: [{name, path, dir, size, mtime, link, image,
   mounted}], truncated}` (`free`/`total` null for the drives; drive rows add `total`, `free`), at most 10,000
-  entries, 403 outside the drives, 404 missing; `POST /api/files/mkdir` (body the new folder's path) 204; mkdir, rename and a job also answer 409 `the drive is being ejected` for a path under a drive an eject is releasing (`install::ejecting`; a job checks `from` and `to`);
+  entries, 403 outside the drives, 404 missing; with `files_installed` the drives include `{name: "/user/app",
+  path: "/user/app", readonly: true, ...}` (no `total`/`free`) and a system app folder's answer has `readonly: true`; `POST /api/files/mkdir` (body the new folder's path) 204; mkdir, rename and a job also answer 409 `the drive is being ejected` for a path under a drive an eject is releasing (`install::ejecting`; a job checks `from` and `to`);
   `POST /api/files/rename` (body `{"path", "name"}`) 204, 400 a name that is not one plain name, 409 with the
   reason, 500 when the rename fails; `POST /api/files/job` (body
   `{"op": "copy|move|unpack|delete", "from", "to", "replace"}`, `to` empty for delete, `replace` default false)
-  204 once checked, 409 with the reason (see "Files"), 400 bad op or a non-image unpack, 500 when the job thread can't start; `GET /api/files/job` -> the last job or `null`;
+  204 once checked (with `files_installed`, `copy` and `unpack` also take a `from` in a system app folder), 409 with the reason (see "Files"), 400 bad op or a non-image unpack, 500 when the job thread can't start; `GET /api/files/job` -> the last job or `null`;
   `POST /api/files/cancel` 204, 409 when none runs.
 - `GET /api/fan` -> `{enabled, current, stock, applied, other, soc, cpu, m2, history, interval}`: `enabled` = the fan
   thread runs; `current` the live target (one GET of `/dev/icc_fan`, null when it fails); `stock` (`fan_stock`, else 91);

@@ -1327,7 +1327,7 @@ impl Watcher {
             // ponytail: the real status is unknown (no NOTE_EXIT); logged as exited with 0.
             self.on_exit(pid, 0);
         }
-        if !self.sessions.values().any(|s| s.live() && s.drives.is_some()) {
+        if crate::shutdown::sleeping() || !self.sessions.values().any(|s| s.live() && s.drives.is_some()) {
             return;
         }
         // A failed read is not "every drive gone": the aliases stay until the next tick.

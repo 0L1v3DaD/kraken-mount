@@ -21,6 +21,8 @@ pub struct Settings {
     pub ampr_installed_off: Vec<String>,
     /// Delete the source .pkg after the console reports its install done (install.rs).
     pub install_delete_source: bool,
+    /// The Files tab shows /user/app and copies from the console's app folders, read only (files.rs).
+    pub files_installed: bool,
     pub add_emulators: bool,
     /// Title ids that get no bundled PlayGo stub (pgo_stub): not added, not upgraded.
     pub playgo_off: Vec<String>,
@@ -120,6 +122,7 @@ impl Default for Settings {
             ampr_installed_on: Vec::new(),
             ampr_installed_off: Vec::new(),
             install_delete_source: false,
+            files_installed: false,
             add_emulators: true,
             playgo_off: Vec::new(),
             overlay_off: Vec::new(),
@@ -163,6 +166,7 @@ const HELP: &[(&str, &str)] = &[
     ("ampr_installed_on", "title ids of installed games that run through ampr-emu-ng whatever ampr_installed says"),
     ("ampr_installed_off", "title ids of installed games that run without ampr-emu-ng whatever ampr_installed says"),
     ("install_delete_source", "true = delete the source .pkg once the console reports its install done (Install tab)"),
+    ("files_installed", "true = the Files tab shows the installed games folder /user/app; it and /mnt/extN/user/app can be copied and unpacked from, never changed"),
     ("add_emulators", "true = add the bundled DLC (dlc_emu) and PlayGo (pgo_stub) emulators to a game's fakelib when it needs them and ships none (a change only refreshes fakelib/)"),
     ("playgo_off", "title ids that get no bundled PlayGo stub (pgo_stub): not added, not upgraded; a libScePlayGo.sprx the game ships stays (a change only refreshes fakelib/)"),
     ("overlay_off", "title ids (folder and installed games; a pkg game keeps its overlay) that get no fakelib overlay at launch: not the game's fakelib/, not ampr-emu-ng, not the emulators (a change only refreshes fakelib/)"),
@@ -238,6 +242,7 @@ fn set(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
         "inject_ampr" => s.inject_ampr = flag(v)?,
         "ampr_installed" => s.ampr_installed = flag(v)?,
         "install_delete_source" => s.install_delete_source = flag(v)?,
+        "files_installed" => s.files_installed = flag(v)?,
         "add_emulators" => s.add_emulators = flag(v)?,
         "ampr_installed_on" | "ampr_installed_off" if crate::scan::valid_tid(v) => {
             let list = if key == "ampr_installed_on" { &mut s.ampr_installed_on } else { &mut s.ampr_installed_off };
@@ -517,6 +522,7 @@ fn render(s: &Settings) -> String {
                 out += &format!("{k} = [{}]\n", items.join(", "));
             }
             "install_delete_source" => out += &format!("{k} = {}\n", s.install_delete_source),
+            "files_installed" => out += &format!("{k} = {}\n", s.files_installed),
             "add_emulators" => out += &format!("{k} = {}\n", s.add_emulators),
             "playgo_off" => {
                 let items: Vec<String> = s.playgo_off.iter().map(|t| toml_quote(t)).collect();
@@ -630,6 +636,7 @@ pub fn to_json(s: &Settings) -> Value {
         "ampr_installed_on": s.ampr_installed_on,
         "ampr_installed_off": s.ampr_installed_off,
         "install_delete_source": s.install_delete_source,
+        "files_installed": s.files_installed,
         "add_emulators": s.add_emulators,
         "playgo_off": s.playgo_off,
         "overlay_off": s.overlay_off,

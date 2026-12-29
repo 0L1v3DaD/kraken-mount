@@ -258,6 +258,10 @@ fn run(state: &State) {
     let mut tries = 0; // failed restores after fan_on turned false
     let mut last: Option<Option<String>> = None; // the game of the last decision (Some(None) = menu)
     loop {
+        if crate::shutdown::sleeping() {
+            std::thread::sleep(TICK);
+            continue;
+        }
         let s = state.settings.lock().unwrap().clone();
         if !s.fan_on {
             let mut l = live();

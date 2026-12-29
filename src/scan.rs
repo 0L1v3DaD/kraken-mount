@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
+use crate::shutdown::stopping;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Packing {
     Plain,
@@ -752,6 +754,10 @@ fn cached_param(cached: &HashMap<PathBuf, String>, pkg: &Path, size: u64, mtime:
 }
 
 fn scan_error(result: &mut ScanResult, path: PathBuf, error: impl std::fmt::Display) {
+    // The drives are being released and the caller drops this pass: not an error of the source.
+    if stopping() {
+        return;
+    }
     let message = error.to_string();
     // Log only new or changed errors per path: a bad entry would otherwise log every scan.
     let logged = LOGGED.get_or_init(|| Mutex::new(HashMap::new()));
@@ -889,7 +895,8 @@ fn candidates(root: &Path, roots: &[String], exclude: &[String], include: &[Stri
 #[allow(clippy::too_many_arguments)]
 fn descend(dir: &Path, level: u8, depth: u8, roots: &[String], exclude: &[String], include: &[String], listed: &mut HashSet<PathBuf>, nested: &mut Vec<PathBuf>, result: &mut ScanResult) {
     // Our own caches (an FPKG cache's app0 looks like a game folder) and image mounts (sources already).
-    if [crate::DATA_DIR, crate::image::MOUNT_BASE].iter().any(|p| dir.starts_with(p))
+    if stopping()
+        || [crate::DATA_DIR, crate::image::MOUNT_BASE].iter().any(|p| dir.starts_with(p))
         || !dir.is_dir()
         || is_game_dir(dir)
         || roots.iter().any(|r| Path::new(r) == dir)
@@ -932,6 +939,7 @@ fn include_below(path: &Path, include: &[String]) -> bool {
 /// Finds the sources under `roots`: .pkg files, images and game folders directly in a root and up to `scan_depth` below
 /// (see `candidates`). `excluded` sources are skipped before claiming a title id. Installed games claim first at rank 0;
 /// `installing` is reserved with no source (`claim_installed`). Patch/DLC .pkg go to `packages`, never `games` or `errors`.
+/// Returns early while `stopping()`: the result is then partial and the caller drops it; the memo and logged-once lists stay.
 #[allow(clippy::too_many_arguments)]
 pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports: bool, stability_wait: u64, depth: u8, installing: Option<&str>, ng_installed: &dyn Fn(&str) -> bool) -> ScanResult {
     let mut result = ScanResult { games: Vec::new(), duplicates: Vec::new(), errors: Vec::new(), unstable: Vec::new(), packages: Vec::new(), timing: String::new() };
@@ -951,7 +959,7 @@ pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports:
     // then tries the other roots and /data/homebrew).
     let owner = Path::new(roots.first().map_or("/data/homebrew", String::as_str));
     let installed = crate::installed::list().into_iter()
-        .filter(|g| Some(g.title_id.as_str()) != installing)
+        .filter(|g| !stopping() && Some(g.title_id.as_str()) != installing)
         .map(|g| {
             // An internal debug FPKG install with ampr_installed, or whose package carries its own ampr (own_ampr), is a pkg source
             // (ng pkg mode, see installed_pkg); retail and extended-storage installs stay native.
@@ -978,6 +986,9 @@ pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports:
     // beats a source found directly in a root (claim).
     let (mut listed, mut order, mut later) = (HashSet::new(), Vec::new(), Vec::new());
     for root in roots {
+        if stopping() {
+            return result;
+        }
         let root = Path::new(root);
         let (top, nested) = candidates(root, roots, exclude, include, depth, &mut listed, &mut result);
         order.extend(top.into_iter().map(|p| (root, p, false)));
@@ -985,6 +996,9 @@ pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports:
     }
     order.extend(later);
     for (root, mut path, nested) in order {
+        if stopping() {
+            return result;
+        }
         lap(1);
         let metadata = match fs::metadata(&path) {
             Ok(metadata) => metadata,
@@ -1031,6 +1045,9 @@ pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports:
                     title_name: title_name.clone(), version: version.clone(), size: metadata.len(), image: Some(path),
                 });
                 continue;
+            }
+            if stopping() {
+                return result;
             }
             let dir = match crate::image::ensure(&path, &probe) {
                 Ok(dir) => dir,
@@ -1123,6 +1140,10 @@ pub fn scan(roots: &[String], exclude: &[String], include: &[String], backports:
         };
         let (tid, rank) = (source.title_id.clone(), rank(source.kind));
         claim(&mut seen, &mut games, &mut result.duplicates, &tid, rank, nested, Some(source));
+    }
+    // Cut during the last entry or the listing: the cleanups below need a whole pass.
+    if stopping() {
+        return result;
     }
     result.games = games.into_iter().flatten().collect();
     result.games.sort_by(|a, b| a.title_name.cmp(&b.title_name));

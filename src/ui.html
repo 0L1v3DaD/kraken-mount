@@ -1712,6 +1712,9 @@ html.kbd .sheet button.primary:focus { background: var(--accent); border-color: 
     <label class="row"><span><span class="lbl" data-i18n="idel">Delete the .pkg after it installs</span>
       <span class="hint" data-i18n="idelSame">Same switch as on the Install screen.</span></span>
       <input type="checkbox" id="f_install_delete_source"></label>
+    <label class="row"><span><span class="lbl" data-i18n="filesInstalled">Show installed games in Files (read only)</span>
+      <span class="hint" data-i18n="filesInstalledHint">Adds the console's /user/app folder under /data in the Files tab, to copy games from. Nothing in it can be changed.</span></span>
+      <input type="checkbox" id="f_files_installed"></label>
   </section>
   <section class="group" aria-labelledby="g-web">
     <h3 id="g-web" data-i18n="gWeb">Web UI access</h3>
@@ -2842,7 +2845,11 @@ function joinPath(dir, name) { return (dir === '/' ? '' : dir) + '/' + name; }
 function stemOf(name) { var i = name.lastIndexOf('.'); return i > 0 ? name.slice(0, i) : name; }
 function flNameOk(n) { return !!n && n.indexOf('/') < 0 && n !== '.' && n !== '..'; }
 // "/" and "/mnt" are outside the drives (files.rs `rule`): such a path has no drive root.
-function flRoot(path) { var m = path.match(/^(\/(data|mnt\/(usb|ext)\d+)|(net|ntfs):\/\/[A-Za-z0-9]+)(?=\/|$)/); return m ? m[0] : ''; }
+function flRoot(path) { var m = path.match(/^(\/(data|mnt\/(usb|ext)\d+|user\/app)|(net|ntfs):\/\/[A-Za-z0-9]+)(?=\/|$)/); return m ? m[0] : ''; }
+// The console's installed games folders: nothing is ever written there.
+function flSysApp(path) { return /^(\/mnt\/ext\d+)?\/user\/app(\/|$)/.test(path); }
+// A drive's name in the Files screen: the console's own folders by their real path (the mark keeps the "/" in front in RTL).
+function flDrive(path) { return path === '/data' || path === '/user/app' ? '\u200E' + path : driveLabel(path); }
 // The paths from the drives list down to `path`: '', the drive root, then each folder.
 function flTrail(path) {
   if (!path) return [''];
@@ -2853,7 +2860,7 @@ function flTrail(path) {
   return out;
 }
 function flCrumbs(path, rootsLabel) {
-  return flTrail(path).map(function (p, i) { return { path: p, label: i === 0 ? rootsLabel : i === 1 ? driveLabel(p) : baseName(p) }; });
+  return flTrail(path).map(function (p, i) { return { path: p, label: i === 0 ? rootsLabel : i === 1 ? flDrive(p) : baseName(p) }; });
 }
 // Tree rows: each trail level's folders with the next level opened under its trail entry;
 // the open folder's own folders come last. `cache` maps a path to its folder entries.
@@ -2862,7 +2869,7 @@ function flTree(trail, cache) {
   (function walk(i, depth) {
     var next = i + 1 < trail.length ? trail[i + 1] : null;
     (cache[trail[i]] || (next ? [{ path: next }] : [])).forEach(function (e) {
-      rows.push({ path: e.path, name: i === 0 ? driveLabel(e.path) : baseName(e.path), depth: depth, cur: e.path === cur });
+      rows.push({ path: e.path, name: i === 0 ? flDrive(e.path) : baseName(e.path), depth: depth, cur: e.path === cur });
       if (e.path === next) walk(i + 1, depth + 1);
     });
   })(0, 0);
@@ -3013,13 +3020,13 @@ function flRenderTree() {
     b.appendChild(flIcon('folder'));
     b.appendChild(el('span', 'flnm', r.name));
     b.onclick = function () { loadFiles(r.path); };
-    flDropTarget(b, r.path);
+    if (!flSysApp(r.path)) flDropTarget(b, r.path);
     box.appendChild(b);
     if (fk === 'tree:' + r.path) b.focus();
   });
 }
 function flRow(f, here) {
-  var mk = !!f.mk, edit = mk || (flEdit && flEdit.path === f.path), row = el('div', 'flrow'), nm;
+  var ro = !!(here && filesData && filesData.readonly), mk = !!f.mk, edit = mk || (flEdit && flEdit.path === f.path), row = el('div', 'flrow'), nm;
   row._f = f;
   var icon = flIcon(f.total != null ? 'drive' : f.dir ? 'folder' : f.image ? 'image' : 'file');
   if (edit) {
@@ -3043,10 +3050,11 @@ function flRow(f, here) {
   } else {
     nm = flBtn('flname', f.dir ? t('flOpen') + ' ' + f.path : f.name, 'open:' + f.path);
     nm.appendChild(icon);
-    nm.appendChild(el('span', 'flnm', here ? f.name : driveLabel(f.path)));
+    nm.appendChild(el('span', 'flnm', here ? f.name : flDrive(f.path)));
     if (!here && isVirtual(f.path)) nm.appendChild(el('span', 'fltag', driveTag(f.path)));
     if (f.link) nm.appendChild(el('span', 'fltag', t('flLink')));
     if (f.mounted) nm.appendChild(el('span', 'fltag', t('flMounted')));
+    if (!here && f.readonly) nm.appendChild(el('span', 'fltag', t('flReadOnly')));
     if (f.dir) nm.onclick = function () { loadFiles(f.path); };
   }
   row.appendChild(nm);
@@ -3059,7 +3067,7 @@ function flRow(f, here) {
     return b;
   };
   if (here) {
-    if (!f.mounted) {
+    if (!f.mounted && !ro) {
       act('edit', 'rename', t('flRename'), function () { flStartRename(f); });
       act('moveto', 'move', t('flMoveTo'), function () { flPickOpen('move', f); });
       act('trash', 'delete', t('flDelete'), function () { flDelete(f); });
@@ -3070,7 +3078,7 @@ function flRow(f, here) {
       var first = $('fllist').querySelector('.flmenu button');
       if (first) first.focus();
     });
-    if (!f.dir && /\.pkg$/i.test(f.name)) act('install', 'install', t('flInstall'), function () { flInstall(f); });
+    if (!ro && !f.dir && /\.pkg$/i.test(f.name)) act('install', 'install', t('flInstall'), function () { flInstall(f); });
     if (flMenu === f.path) {
       menu = el('div', 'flmenu');
       var item = function (op, label) {
@@ -3083,7 +3091,7 @@ function flRow(f, here) {
       item('copy', t('flCopyTo'));
       if (f.image) item('unpack', t('flUnpack'));
     }
-    if (!f.mounted) {
+    if (!f.mounted && !ro) {
       row.draggable = true;
       row.ondragstart = function (e) { flDrag = f; try { e.dataTransfer.setData('text/plain', f.path); } catch (x) {} };
       row.ondragend = function () { flDrag = null; };
@@ -3091,7 +3099,7 @@ function flRow(f, here) {
   }
   if (f.dir) {
     act('chevron', 'open', t('flOpen'), function () { loadFiles(f.path); });
-    if (here) flDropTarget(row, f.path);
+    if (here && !ro && !flSysApp(f.path)) flDropTarget(row, f.path);
   } else {
     // An invisible chevron slot, so file and folder rows keep their buttons in one column.
     var sp = acts.appendChild(el('button', 'small fla flsp'));
@@ -3119,7 +3127,7 @@ function renderFiles(d) {
   flToolbar(here);
   setText($('flfree'), d && d.free != null && d.total ? t('flFree', { free: gb(d.free), total: gb(d.total) }) : '');
   $('flup').disabled = !(d && here && d.parent != null);
-  $('flmk').hidden = !here;
+  $('flmk').hidden = !here || !!d.readonly;
   setText($('flcount'), d ? t('flCount', { d: dirs, f: shown.length - dirs }) : '');
   $('flempty').hidden = !d || !!list.length;
   $('fltrunc').hidden = !(d && d.truncated);
@@ -3160,7 +3168,13 @@ async function loadFiles(dir) {
     renderFiles(d);
     flFillTrail(req);
   } catch (e) {
-    if (req === filesReq) live($('flmsg'), function () { return t('flLoadFailed', { error: e.message }); });
+    if (req !== filesReq) return;
+    // Installed games switched off while open (saved folder, bookmark): back to the drives, then say why.
+    if (flRoot(dir || '') === '/user/app') {
+      await loadFiles('');
+      if (filesReq !== req + 1) return;
+    }
+    live($('flmsg'), function () { return t('flLoadFailed', { error: e.message }); });
   }
 }
 // The tree's upper levels, fetched once each (a failed one just stays collapsed to its trail entry).
@@ -3239,7 +3253,7 @@ function flPickOpen(op, f) {
   $('flpickok').disabled = true;
   $('flpick').hidden = false;
   syncInert();
-  flPickLoad(filesDir);
+  flPickLoad(filesData && filesData.readonly ? '' : filesDir);
 }
 async function flPickLoad(dir) {
   var p = flPick, req = ++p.req;
@@ -3266,8 +3280,8 @@ function flPickRender(focus) {
     box.appendChild(b);
   };
   if (path && d.parent != null) row('up', t('flParent'), d.parent);
-  flSort(d.entries || []).forEach(function (e) { if (e.dir && e.path !== p.f.path) row(path ? 'folder' : 'drive', path ? e.name : driveLabel(e.path), e.path); });
-  $('flpickok').disabled = !path;
+  flSort(d.entries || []).forEach(function (e) { if (e.dir && !e.readonly && e.path !== p.f.path) row(path ? 'folder' : 'drive', path ? e.name : flDrive(e.path), e.path); });
+  $('flpickok').disabled = !path || !!d.readonly;
   if (focus) { var first = box.querySelector('button') || $('flpickok'); first.focus(); }
 }
 function flPickClose() {
@@ -3319,7 +3333,7 @@ function moveInFiles(t, k) {
 // Delete key and F2 act on the focused row.
 function flRowKey(t, k) {
   var row = t.closest && t.closest('.flrow'), f = row && row._f;
-  if (!f || !f.path || f.mounted || !filesData || !filesData.path) return false;
+  if (!f || !f.path || f.mounted || !filesData || !filesData.path || filesData.readonly) return false;
   if (k === 'F2') flStartRename(f); else flDelete(f);
   return true;
 }
@@ -4450,7 +4464,7 @@ function moveInBanner(btn, key) {
 }
 
 // ---- chunk 3: settings, log, views, keys ----
-var BOOLS = ['inject_ampr', 'ampr_installed', 'add_emulators', 'ampr_auto_update', 'install_delete_source', 'backports', 'auto_remove_missing', 'notify', 'log', 'debug'];
+var BOOLS = ['inject_ampr', 'ampr_installed', 'add_emulators', 'ampr_auto_update', 'install_delete_source', 'files_installed', 'backports', 'auto_remove_missing', 'notify', 'log', 'debug'];
 var NUMS = ['scan_interval_seconds', 'stability_wait_seconds', 'scan_depth', 'auto_remove_delay_seconds', 'low_space_gb'];
 var settingsRequest = 0;
 function fillSettings(v) {
@@ -4542,6 +4556,8 @@ async function flushSave() {
     var r = await fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body) });
     if (!r.ok) throw new Error((await r.text()) || 'HTTP ' + r.status);
+    // The Files tree caches the drives list, which has or lacks the /user/app row.
+    if ('files_installed' in body) flCache = {};
   } catch (e) {
     err = e.message;
     for (k in body) if (!(k in pending)) pending[k] = body[k];

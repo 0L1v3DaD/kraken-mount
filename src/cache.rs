@@ -71,6 +71,14 @@ fn bad(msg: String) -> Error {
     Error::new(ErrorKind::InvalidData, msg)
 }
 
+/// Ends a build on Stop or rest mode: its open files would keep a drive from being released.
+fn refuse_stopping() -> Result<()> {
+    if crate::shutdown::stopping() {
+        return Err(Error::other("Kraken Mount is stopping or in rest mode; not finished"));
+    }
+    Ok(())
+}
+
 fn vfs(e: kraken_mount_pkg::Error) -> Error {
     match e {
         kraken_mount_pkg::Error::Io(code) if code > 0 => Error::from_raw_os_error(code),
@@ -141,6 +149,7 @@ fn extract<R: PRead>(p: &Pkg, io: &R, e: &Entry, dest: &Path, buf: &mut [u8]) ->
     let mut out = File::create(dest)?;
     let mut off = 0u64;
     while off < e.size {
+        refuse_stopping()?;
         let n = p.read_at(io, e, off, buf).map_err(vfs)?;
         if n == 0 {
             return Err(bad(format!("{}: short read at {off}", e.path)));
@@ -150,6 +159,20 @@ fn extract<R: PRead>(p: &Pkg, io: &R, e: &Entry, dest: &Path, buf: &mut [u8]) ->
     }
     drop(out);
     exec_mode(dest)
+}
+
+/// `fs::copy` in CHUNK-sized steps that ends on Stop or rest mode; `to` gets 0777.
+fn copy_file(from: &Path, to: &Path) -> Result<()> {
+    use std::io::Read;
+    let (src, mut out) = (File::open(from)?, File::create(to)?);
+    loop {
+        refuse_stopping()?;
+        if std::io::copy(&mut (&src).take(CHUNK as u64), &mut out)? == 0 {
+            break;
+        }
+    }
+    drop(out);
+    exec_mode(to)
 }
 
 /// 0777, like SMP's fakelib copies: the PS5 loader refuses a module whose file has no
@@ -230,6 +253,8 @@ fn clear_build(dir: &Path) -> Result<()> {
         if Path::new(rel).components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
             continue;
         }
+        // `.built` stays whole until the end, so a clear cut short is done again.
+        refuse_stopping()?;
         let path = dir.join(rel);
         match fs::symlink_metadata(&path) {
             Ok(m) if m.is_dir() => dirs.push(path),
@@ -389,13 +414,24 @@ impl Access {
     }
 
     /// `path` itself (lstat), then everything under it when it is a dir. Modules also get `modules`.
+    /// Ends early on Stop or rest mode (soft.rs walks the title again), so it reads the dirs itself, not through `walk`.
     fn tree(&mut self, path: &Path, dirs: u32, files: u32, modules: u32) {
         let Ok(m) = fs::symlink_metadata(path) else { return };
         let bits = |p: &Path| if is_module(p) { files | modules } else { files };
         self.entry(path, &m, dirs, bits(path));
-        if m.is_dir() {
-            for (p, m) in walk(path) {
+        let mut todo = if m.is_dir() { vec![path.to_path_buf()] } else { Vec::new() };
+        while let Some(d) = todo.pop() {
+            let Ok(rd) = fs::read_dir(&d) else { continue };
+            for e in rd.flatten() {
+                if crate::shutdown::stopping() {
+                    return;
+                }
+                let p = e.path();
+                let Ok(m) = fs::symlink_metadata(&p) else { continue };
                 self.entry(&p, &m, dirs, bits(&p));
+                if m.is_dir() {
+                    todo.push(p);
+                }
             }
         }
     }
@@ -1328,9 +1364,7 @@ fn copy_flat(from: &Path, to: &Path, keep: impl Fn(&str) -> bool) -> Result<()> 
         if !fs::metadata(e.path()).is_ok_and(|m| m.is_file()) || !keep(&name) {
             continue;
         }
-        let dest = to.join(&name);
-        fs::copy(e.path(), &dest)?;
-        exec_mode(&dest)?;
+        copy_file(&e.path(), &to.join(&name))?;
     }
     Ok(())
 }
@@ -1395,6 +1429,7 @@ fn add_emus(tid: &str, fakelib: &Path, dlc: bool, pgo_off: bool, mut playgo: imp
 fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Result<()> {
     let dir = dir(&src.title_id);
     let fakelib = dir.join("fakelib");
+    refuse_stopping()?;
     match fs::remove_dir_all(&fakelib) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -1467,6 +1502,8 @@ fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Resu
         let keep = keep_game_ng(&src.title_id, &fakelib);
         copy_flat(Path::new(AMPR_DIR), &fakelib, |n| ampr_copied(n) && !(keep && n.eq_ignore_ascii_case(AMPR_LIB)))?;
     }
+    // A drive released meanwhile reads as a missing lib dir: that fakelib must not count as fresh.
+    refuse_stopping()?;
     fs::write(dir.join(AMPR_STATE), state.to_string())
 }
 
@@ -1475,6 +1512,13 @@ fn compose_fakelib(src: &Source, s: &Settings, pkg: Option<(&Io, &Pkg)>) -> Resu
 pub fn refresh_fakelib(src: &Source, s: &Settings) -> Result<()> {
     log!("{}: refreshing {}", src.title_id, dir(&src.title_id).join("fakelib").display());
     let pkg = if src.kind == Kind::Pkg { Some(open(&src.path)?) } else { None };
+    refuse_stopping()?;
+    // Without "ampr" check() refreshes again: a refresh cut off midway must not look fresh when the inputs change back.
+    let state = dir(&src.title_id).join(AMPR_STATE);
+    if let Some(mut v) = fs::read(&state).ok().and_then(|b| serde_json::from_slice::<serde_json::Map<_, _>>(&b).ok()) {
+        v.remove("ampr");
+        fs::write(&state, serde_json::Value::Object(v).to_string())?;
+    }
     compose_fakelib(src, s, pkg.as_ref().map(|(io, p)| (io, p)))
         .and_then(|()| {
             // check() matched the stamp and inputs: the current stamp with `.done`'s own mtime
@@ -1583,6 +1627,7 @@ fn build_inner(src: &Source, s: &Settings, before: &HashSet<PathBuf>) -> Result<
         // (files, bytes) extracted because the index cannot map them, sparse ones aside (logged each).
         let mut unpackable = (0u64, 0u64);
         for e in p.files().filter(|e| !e.is_dir) {
+            refuse_stopping()?;
             let lower = e.path.to_ascii_lowercase();
             // dump-forge always puts a fresh ampr_emu.index (loose files only) into a pkg: ours replaces it.
             if lower == "ampr_emu.index" {
@@ -1651,11 +1696,12 @@ fn build_inner(src: &Source, s: &Settings, before: &HashSet<PathBuf>) -> Result<
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent)?;
             }
-            fs::copy(&path, &dest)?;
-            exec_mode(&dest)?;
+            copy_file(&path, &dest)?;
             files.insert(lower, loose(rel.to_string(), m.len()));
         }
     }
+    // A backport on a drive released meanwhile lists as empty: no `.done` for that.
+    refuse_stopping()?;
     // fakelib/ is not indexed: it reaches the game as the common/lib overlay, and with a writable /app0 an index miss goes
     // to the real file (ng), so a refresh needs no index rewrite. kraken.image names the pkg in launch.rs's /app0/kraken mount.
     fs::create_dir_all(dir.join(PKG_MOUNT_DIR))?;

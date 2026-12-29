@@ -950,7 +950,10 @@ fn route(state: &Arc<State>, head: &str, body: &[u8], loopback: bool) -> Reply {
         ("POST", p) if p.starts_with("/api/close/") => close(state, &p["/api/close/".len()..]),
         ("GET", "/api/qr") => qr(head),
         // Files tab (src/files.rs): all reachable from the LAN, as the rest of the UI.
-        ("POST", "/api/files/list") => files_reply(crate::files::list(&String::from_utf8_lossy(body), &files_guard(state, false)).map(|v| v.to_string())),
+        ("POST", "/api/files/list") => {
+            let apps = state.settings.lk().files_installed;
+            files_reply(crate::files::list(&String::from_utf8_lossy(body), &files_guard(state, false), apps).map(|v| v.to_string()))
+        }
         ("POST", "/api/files/mkdir") => files_reply(crate::files::mkdir(&String::from_utf8_lossy(body), &files_guard(state, true)).map(|_| String::new())),
         ("POST", "/api/files/rename") => files_rename(state, body),
         ("POST", "/api/files/job") => files_job(state, body),
@@ -1818,7 +1821,8 @@ fn files_job(state: &Arc<State>, body: &[u8]) -> Reply {
     let field = |k: &str| b[k].as_str().unwrap_or_default().to_string();
     let replace = b["replace"].as_bool().unwrap_or(false);
     let st = state.clone();
-    files_reply(crate::files::start(&field("op"), &field("from"), &field("to"), replace, &files_guard(state, true), move || st.wake()).map(|_| String::new()))
+    let apps = state.settings.lk().files_installed;
+    files_reply(crate::files::start(&field("op"), &field("from"), &field("to"), replace, &files_guard(state, true), apps, move || st.wake()).map(|_| String::new()))
 }
 
 /// POST /api/files/rename, body = {"path": path, "name": new name}.

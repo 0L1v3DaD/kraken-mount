@@ -963,13 +963,13 @@ impl Drop for Busy {
 fn run(state: &State, e: &Entry) -> String {
     let (tid, path) = (e.job.title_id.as_str(), &e.src.path);
     let mut said = false;
-    // No install while a game runs.
-    while state.paused() {
+    // No install while a game runs, nor in rest mode (which may have just killed that game).
+    while state.paused() || crate::shutdown::resting() {
         if CANCEL.load(Ordering::SeqCst) {
             return "cancelled".into();
         }
         if !said {
-            log!("install {tid}: waiting for the running game to exit");
+            log!("install {tid}: waiting for the running game to exit or the console to wake");
             said = true;
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -1075,7 +1075,15 @@ pub(crate) fn net_delete_ok(p: &str) -> Result<(), String> {
 /// A base game: marker first, then Kraken's own home-screen entry goes, so the install gets a clean
 /// title id. Under `work`: no scan pass touches it meanwhile. Ok(true): this call wrote the marker.
 fn prepare_base(state: &State, tid: &str) -> Result<bool, String> {
-    let _work = state.work.lock().unwrap_or_else(|e| e.into_inner());
+    // The lock may come only after rest mode began: given back until the wake.
+    let _work = loop {
+        let work = state.work.lock().unwrap_or_else(|e| e.into_inner());
+        if !crate::shutdown::resting() {
+            break work;
+        }
+        drop(work);
+        crate::shutdown::wait_awake();
+    };
     let new = !crate::installed::marked(tid);
     crate::installed::mark(tid).map_err(|e| format!("{}/{tid}: {e}", crate::installed::MARKERS))?;
     let r = remove_entry(state, tid);
@@ -1139,6 +1147,7 @@ fn install(e: &Entry, srv: &Serving, url: &str, fresh: bool) -> Result<(), Strin
         }
     }
     let patch_before = patch_files(tid);
+    crate::shutdown::wait_awake();
     let (cid, task) = submit(url, &e.job.name.replace('\0', ""), tid, fresh)?;
     log!("install {tid}: accepted, content id {cid}, task type {task}");
     let r = poll(srv, tid, &cid, task, fresh, &patch_before, &mut t);
@@ -1165,10 +1174,13 @@ fn poll(srv: &Serving, tid: &str, cid: &str, task: u8, fresh: bool, patch_before
         if CANCEL.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        // The /pkg URL is closed in rest mode and its grace: only awake time counts as idle.
+        // The /pkg URL is closed in rest mode and its grace: no installer call, and only awake time counts.
         if crate::shutdown::sleeping() {
             srv.live().last = Instant::now();
             native.2 = Instant::now();
+            deadline = deadline.map(|_| Instant::now() + START_TIMEOUT);
+            std::thread::sleep(Duration::from_secs(1));
+            continue;
         }
         let (idle, covered, failed) = {
             let l = srv.live();

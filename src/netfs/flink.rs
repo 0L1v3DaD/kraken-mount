@@ -268,6 +268,9 @@ fn keepalive(w: Weak<Inner>) {
         if i.dead.load(Ordering::SeqCst) {
             return;
         }
+        if crate::shutdown::sleeping() {
+            continue;
+        }
         let Ok(mut ctl) = i.ctl.try_lock() else { continue };
         if let Err(e) = ctl.call("info", Value::Null) {
             i.dead.store(true, Ordering::SeqCst);

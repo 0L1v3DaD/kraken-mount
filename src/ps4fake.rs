@@ -235,6 +235,9 @@ fn place_in(root: &Path, pkg_path: &Path, tid: &str) -> io::Result<()> {
     // changeinfo.xml and changeinfo_00..30.xml: entries 0x1260..0x127f.
     let changes = std::iter::once("changeinfo/changeinfo.xml".to_string()).chain((0..=30).map(|n| format!("changeinfo/changeinfo_{n:02}.xml")));
     for name in META.iter().map(|n| n.to_string()).chain(changes) {
+        if crate::shutdown::stopping() {
+            return Err(err("Kraken Mount is stopping or in rest mode; not finished".into()));
+        }
         // 8 MiB per entry (not cnt_file's 32): a crafted package cannot make ~40 entries write 1.3 GiB of appmeta.
         if let Some(bytes) = crate::scan::cnt_file_capped(pkg_path, &name, 8 << 20) {
             if name.starts_with("changeinfo/") {

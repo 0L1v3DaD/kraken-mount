@@ -24,11 +24,23 @@ static SLEEPING: AtomicBool = AtomicBool::new(false);
 
 /// Stop, shutdown or rest mode (until the web port is bound again): no scan pass, no new mount (register, image).
 pub fn stopping() -> bool {
-    STOPPING.load(Ordering::SeqCst) || sleeping() || crate::web::rest_closed()
+    STOPPING.load(Ordering::SeqCst) || resting()
 }
 
 pub fn sleeping() -> bool {
     SLEEPING.load(Ordering::SeqCst)
+}
+
+/// Rest mode, until the web port is bound again too: an install's URL is on it.
+pub fn resting() -> bool {
+    sleeping() || crate::web::rest_closed()
+}
+
+/// Returns once not `resting()`. For threads that hold no lock and no open drive file.
+pub fn wait_awake() {
+    while resting() {
+        std::thread::sleep(Duration::from_secs(1));
+    }
 }
 
 /// SceSystemStateMgrInfo state (low 16 bits) SYSTEM_STATE_MGR_STATE_SHUTDOWN_ON_GOING.
@@ -77,6 +89,7 @@ fn watch(state: &State) {
         if resume_at.is_some_and(|t| t.elapsed() >= RESUME_GRACE) {
             resume_at = None;
             SLEEPING.store(false, Ordering::SeqCst);
+            crate::sys::LOG_HOLD.store(false, Ordering::SeqCst);
             crate::launch::log_rest_mode(false);
             log!("rest mode: left; the next scan pass mounts again");
             crate::web::rest_changed();
@@ -94,6 +107,7 @@ fn watch(state: &State) {
         let cur = pattern & 0xFFFF;
         match edge(prev, cur, sleeping()) {
             Some(Edge::Shutdown) => {
+                crate::sys::LOG_HOLD.store(false, Ordering::SeqCst);
                 log!("shutdown: console shutting down (SceSystemStateMgrInfo={pattern:#x}); releasing mounts");
                 release_all(state);
                 return;
@@ -103,12 +117,19 @@ fn watch(state: &State) {
             Some(Edge::Sleep) => {
                 log!("rest mode: entering (SceSystemStateMgrInfo={pattern:#x})");
                 sleep(state);
+                // No write to /data while the kernel suspends its disk threads.
+                crate::sys::LOG_HOLD.store(true, Ordering::SeqCst);
             }
             Some(Edge::Resume) => resume_at = Some(Instant::now()),
             None => {}
         }
         prev = cur;
     }
+}
+
+/// Start-up still waits for ShadowMount+ (main::wait_ready): its /system_ex/app mounts look like ours.
+fn smp_runs(state: &State) -> bool {
+    state.waiting.lock().unwrap_or_else(|e| e.into_inner()).is_some()
 }
 
 /// SMP request_runtime_sleep_mode: no new mount, USB-backed games killed (launch::prepare_sleep),
@@ -118,7 +139,8 @@ fn sleep(state: &State) {
     // The accept thread closes both web listeners now, not after the unmounts.
     crate::web::rest_changed();
     crate::launch::log_rest_mode(true);
-    let left = crate::launch::prepare_sleep(SLEEP_EXIT_TIMEOUT);
+    // No launch watcher yet while ShadowMount+ runs.
+    let left = if smp_runs(state) { Vec::new() } else { crate::launch::prepare_sleep(SLEEP_EXIT_TIMEOUT) };
     if !left.is_empty() {
         log!("rest mode: still on a drive after {} s: {}", SLEEP_EXIT_TIMEOUT.as_secs(), left.join(", "));
     }
@@ -157,6 +179,9 @@ fn release(state: &State, usb_only: bool) {
     }
     // NTFS USB volumes: synced and unmounted (shutdown and rest mode alike; rescan waits for the wake).
     crate::netfs::ntfs::release_all();
+    if smp_runs(state) {
+        return log!("{what}: ShadowMount+ runs; its mounts are left");
+    }
     let t0 = Instant::now();
     let _work = loop {
         match state.work.try_lock() {

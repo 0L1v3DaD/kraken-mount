@@ -179,12 +179,19 @@ fn relink_moved(s: &Settings, src: &Source, from: &std::path::Path) -> std::io::
     // ponytail: the relink rewrites links and the stamp only; the cache's known size is kept.
     cache::relink(src, s, from)?;
     // A registered title skips build_and_register, and the moved copy may have other modes.
-    cache::fix_access(src);
+    soft::access(src, false);
     // An install run through ng: not a move the user made.
     if !scan::installed_pkg(src) {
         toast(s, &i18n::moved(i18n::lang(), &src.title_name, &src.path.to_string_lossy()));
     }
     Ok(())
+}
+
+/// A rebuild that rest mode cut off is forced again after the wake: its cache may already be fresh, its staging not.
+fn redo_if_cut(state: &State, tid: &str, failed: bool) {
+    if failed && shutdown::stopping() {
+        state.forced.lock().unwrap().insert(tid.to_string());
+    }
 }
 
 /// One game of the scan: check, build, register, status. `staged` collects titles for `install_staged`.
@@ -280,7 +287,9 @@ fn process(
         }
     } else {
         state.update(&src.path, |g| g.status = "checking");
-        build_and_register(state, s, src, &fresh, forced)
+        let r = build_and_register(state, s, src, &fresh, forced);
+        redo_if_cut(state, tid, r.is_err() && (forced || !matches!(fresh, Fresh::Fresh)));
+        r
     };
     match r {
         Ok(Reg::Staged) => {
@@ -360,9 +369,10 @@ fn process_ps4(
     log_rebuild(tid, fresh);
     state.update(&src.path, |g| g.status = "building");
     let r = ps4fake::place(src).and_then(|()| cache::build(src, s)).and_then(|()| {
-        cache::fix_access(src);
+        soft::access(src, false);
         ps4fake::mount(tid)
     });
+    redo_if_cut(state, tid, r.is_err() && forced);
     match r {
         Ok(()) if !reg => {
             state.update(&src.path, |g| g.status = "checking");
@@ -623,6 +633,8 @@ fn klog_capture() {
                 return;
             }
         };
+        // No write to /data while the kernel suspends its disk threads; the chunk waits.
+        shutdown::wait_awake();
         if written > 4 << 20 {
             out = std::fs::File::create(OUT).ok();
             written = 0;
@@ -885,11 +897,13 @@ pub(crate) fn get_retry(prefix: &str, url: &str, max: usize, attempts: u32) -> R
     let mut last = String::new();
     for n in 1..=attempts {
         // No network use in rest mode (ng update, self-update check): it waits for the wake.
-        while shutdown::sleeping() {
-            std::thread::sleep(Duration::from_secs(1));
-        }
+        shutdown::wait_awake();
         match net::https_get(url, max) {
-            Ok(b) => return Ok(b),
+            Ok(b) => {
+                // The caller writes it to /data.
+                shutdown::wait_awake();
+                return Ok(b);
+            }
             Err(e) => {
                 log!("{prefix}: GET {url} (attempt {n}/{attempts}): {e}");
                 last = e.to_string();
@@ -1021,6 +1035,8 @@ fn wait_ready(state: &State) {
         let why = launch::find_pid(SMP_PROCESS).is_some().then_some("shadowmount");
         *state.waiting.lock().unwrap() = why;
         match why {
+            // Rest mode or a console shutdown: start-up goes on after the wake.
+            None if shutdown::stopping() => {}
             None => {
                 if waiting {
                     log!("shadowmount: ready; continuing start-up");
@@ -1176,7 +1192,11 @@ fn main() {
     // with another uid. Code that wants a narrower mode sets it explicitly.
     unsafe { libc::umask(0) };
     // panic=abort: record the panic in kraken.log before the payload dies.
-    std::panic::set_hook(Box::new(|info| sys::log_line(&format!("PANIC: {info}"))));
+    std::panic::set_hook(Box::new(|info| {
+        // Also in rest mode: nothing writes the held lines later.
+        sys::LOG_HOLD.store(false, Ordering::SeqCst);
+        sys::log_line(&format!("PANIC: {info}"));
+    }));
     for dir in [DATA_DIR, cache::CACHES, cache::AMPR_DIR] {
         if let Err(e) = std::fs::create_dir_all(dir) {
             sys::notify(&i18n::cannot_create(i18n::lang(), dir, &e.to_string()));
@@ -1203,6 +1223,9 @@ fn main() {
         std::thread::spawn(klog_capture);
     }
     let state = Arc::new(State::new(s));
+    // Set before the rest-mode watch starts: it must not release ShadowMount+'s mounts.
+    *state.waiting.lock().unwrap() = launch::find_pid(SMP_PROCESS).map(|_| "shadowmount");
+    shutdown::spawn(state.clone());
     install::init(state.clone());
     let st = state.settings.lock().unwrap().clone();
     // Not gated on inject_ampr: pkg games get the ampr dir regardless.
@@ -1244,7 +1267,6 @@ fn main() {
     let (mut registered, mut failed) = (HashSet::new(), HashMap::new());
     // Auto-remove timers start after the first full pass: a drive not mounted yet looks missing.
     let (mut timers, mut full_pass, t0) = (MissingTimers::default(), false, std::time::Instant::now());
-    shutdown::spawn(state.clone());
     start::fast_start(&state);
     loop {
         if shutdown::stopping() {

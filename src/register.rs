@@ -43,6 +43,7 @@ fn patch_param_json(buf: &mut Vec<u8>) -> bool {
 /// One staged file: overwritten, then 0666 (a 0600 game file would be unreadable for trophy/save services).
 /// param.json copies get patch_param_json.
 fn copy_file(title_id: &str, src: &Path, dst: &Path) -> io::Result<()> {
+    refuse_stopping(title_id)?;
     // Written beside dst and renamed, so a cut-off copy is never taken for a staged file.
     let mut name = dst.file_name().unwrap_or_default().to_os_string();
     name.push(".krkn-tmp");
@@ -703,6 +704,7 @@ pub fn spawn_snd0info(title_id: &str, delay_ms: u64) {
     let tid = title_id.to_string();
     if let Err(e) = std::thread::Builder::new().spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+        crate::shutdown::wait_awake();
         set_snd0info(&tid);
     }) {
         log!("{title_id}: snd0info thread failed: {e}");

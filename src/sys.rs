@@ -17,6 +17,8 @@ macro_rules! log {
 const LOG_MAX: u64 = 1 << 20;
 /// Settings `log` (false: stdout only). True until the first config load, so start-up is logged.
 pub static LOG_FILE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Rest mode (shutdown.rs): lines wait in memory, and the first one after it is false again writes them all.
+pub static LOG_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Milliseconds since boot (CLOCK_MONOTONIC).
 pub fn uptime_ms() -> u64 {
@@ -44,8 +46,13 @@ pub fn utc(secs: libc::time_t) -> String {
 pub fn log_line(line: &str) {
     let line = stamp() + line;
     // Serialized, so two threads never rotate at once.
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    static HELD: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    held.push(line);
+    if LOG_HOLD.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let lines = std::mem::take(&mut *held).join("\n");
     let open = || std::fs::OpenOptions::new().create(true).append(true).open(LOG_PATH);
     let on = LOG_FILE.load(std::sync::atomic::Ordering::Relaxed);
     let mut f = if on { open() } else { Err(io::ErrorKind::Unsupported.into()) };
@@ -53,11 +60,11 @@ pub fn log_line(line: &str) {
         f = std::fs::File::create(LOG_PATH);
     }
     if let Ok(mut f) = f {
-        let _ = writeln!(f, "{line}");
+        let _ = writeln!(f, "{lines}");
     }
-    drop(guard);
+    drop(held);
     // stdout is elfldr's socket: once it hangs up, println! would panic (panic=abort ends the payload).
-    let _ = writeln!(io::stdout().lock(), "{line}");
+    let _ = writeln!(io::stdout().lock(), "{lines}");
 }
 
 fn cstr(s: &str) -> io::Result<CString> {
