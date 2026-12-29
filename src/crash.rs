@@ -107,17 +107,66 @@ pub fn load() -> HashMap<String, Crash> {
     map
 }
 
-/// Records the dump of `pid`, when there is one, as `tid`'s last crash. `when` is for the log.
-pub fn check(tid: &str, pid: libc::pid_t, status: &str, when: &str) -> bool {
-    let Some((folder, process)) = find_in(Path::new(DIR), tid, pid) else { return false };
-    log!("{tid}: crashed ({process}, {status}), dump found {when}; the console's crash dump: {DIR}/{folder}");
+fn check_in(dir: &Path, file: &Path, tid: &str, pid: libc::pid_t, status: &str, when: &str) -> bool {
+    let Some((folder, process)) = find_in(dir, tid, pid) else { return false };
+    log!("{tid}: crashed ({process}, {status}), dump found {when}; the console's crash dump: {}/{folder}", dir.display());
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let mut all = load();
+    let mut all = if file == Path::new(FILE) { load() } else { load_from(file) };
     all.insert(tid.to_string(), Crash { at, process, folder, status: status.to_string() });
-    if let Err(e) = save_to(Path::new(FILE), &all) {
-        log!("{tid}: could not save {FILE}: {e}");
+    match save_to(file, &all) {
+        Ok(()) => true,
+        Err(e) => {
+            log!("{tid}: could not save {}: {e}", file.display());
+            false
+        }
     }
-    true
+}
+
+/// Records the dump of `pid`, when there is one, as `tid`'s last crash. `when` is for the log.
+/// Returns `true` only when a dump was found and persisted.
+pub fn check(tid: &str, pid: libc::pid_t, status: &str, when: &str) -> bool {
+    check_in(Path::new(DIR), Path::new(FILE), tid, pid, status, when)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn tmp_dir(tag: &str) -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kraken-crash-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn check_in_returns_false_when_save_fails_and_true_when_saved() {
+        let dir = tmp_dir("save");
+        let dumps = dir.join("dumps");
+        let dump_dir = dumps.join("PPSA22327_1795166239");
+        std::fs::create_dir_all(&dump_dir).unwrap();
+        std::fs::write(dump_dir.join("prosperocore-1795166239-0x00000042-eboot.bin.prosperodmp"), b"").unwrap();
+
+        // Missing parent directory makes save_to fail: must return false (do not pretend persisted).
+        let missing_file = dir.join("no-such-dir/crashes.json");
+        assert!(!check_in(&dumps, &missing_file, "PPSA22327", 0x42, "killed by signal 11", "at exit"));
+        assert!(load_from(&missing_file).is_empty());
+
+        // Once the destination directory exists, retry persists and returns true.
+        std::fs::create_dir_all(missing_file.parent().unwrap()).unwrap();
+        assert!(check_in(&dumps, &missing_file, "PPSA22327", 0x42, "killed by signal 11", "100 ms after exit"));
+        let saved = load_from(&missing_file);
+        let c = saved.get("PPSA22327").expect("crash persisted");
+        assert_eq!(c.process, "eboot.bin");
+        assert_eq!(c.folder, "PPSA22327_1795166239");
+        assert_eq!(c.status, "killed by signal 11");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
