@@ -37,12 +37,20 @@ const QUEUE_LIMIT: Duration = Duration::from_secs(600);
 /// InstallByPackage only takes the URL.
 const SUBMIT_LIMIT: Duration = Duration::from_secs(120);
 
-/// A native step that runs: `left` once its caller gave up on it.
+/// A native step that runs: `left` once its caller gave up on it, with `until` recording the
+/// step's own timeout deadline so a user-cancelled step is still waited for up to its deadline
+/// while a genuinely hung step (past `until`) fails later steps at once.
 struct Slot {
     id: u64,
     key: &'static str,
     step: &'static str,
     left: bool,
+    until: Option<Instant>,
+}
+
+/// Whether `slot` has hung past its own deadline after being left by its caller.
+fn slot_hung(slot: &Slot, now: Instant) -> bool {
+    slot.left && slot.until.is_none_or(|u| now >= u)
 }
 
 static SLOTS: Mutex<Vec<Slot>> = Mutex::new(Vec::new());
@@ -102,11 +110,13 @@ pub fn bounded_late<T: Send + 'static>(key: &'static str, step: &'static str, ti
             }
             match s.iter().find(|x| x.key == key) {
                 None => break,
-                Some(x) if x.left || queued.elapsed() >= QUEUE_LIMIT => return Err(format!("{step}: {} is still running", x.step)),
+                Some(x) if slot_hung(x, Instant::now()) || queued.elapsed() >= QUEUE_LIMIT => {
+                    return Err(format!("{step}: {} is still running", x.step));
+                }
                 Some(_) => s = SLOT_CHANGED.wait_timeout(s, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner()).0,
             }
         }
-        s.push(Slot { id, key, step, left: false });
+        s.push(Slot { id, key, step, left: false, until: None });
     }
     let free = move || {
         slots().retain(|x| x.id != id);
@@ -151,6 +161,7 @@ pub fn bounded_late<T: Send + 'static>(key: &'static str, step: &'static str, ti
         return rx.recv().map_err(|_| format!("{step}: no result"));
     };
     x.left = true;
+    x.until = Some(t + limit);
     drop(s);
     SLOT_CHANGED.notify_all();
     let secs = t.elapsed().as_secs();
@@ -920,8 +931,8 @@ fn worker(state: Arc<State>) {
                     j.worker = false;
                     return;
                 }
-                // Rest mode: a queued install waits for the wake (polled: shutdown has no handle on `cv`).
-                if crate::shutdown::sleeping() {
+                // Rest mode (and the ~1 s post-wake port rebind window): wait until PORT is open again.
+                if crate::shutdown::resting() {
                     j = cv.wait_timeout(j, std::time::Duration::from_secs(1)).unwrap_or_else(|e| e.into_inner()).0;
                     continue;
                 }
@@ -1030,6 +1041,17 @@ fn run(state: &State, e: &Entry) -> String {
     let live = Live { coverage: Coverage::default(), last: Instant::now(), failed: None, requests: 0 };
     let srv = Arc::new(Serving { token, url_name, path: path.clone(), total, stamp: st, stop: AtomicBool::new(false),
         live: Mutex::new(live) });
+    // If rest mode started after pick_next (or PORT is still rebinding), wait before handing Sony
+    // an http://127.0.0.1:PORT/pkg/... URL that would be refused.
+    while crate::shutdown::resting() {
+        if CANCEL.load(Ordering::SeqCst) {
+            if new_marker {
+                crate::installed::unmark(tid);
+            }
+            return "cancelled".into();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
     *SERVING.lock().unwrap_or_else(|e| e.into_inner()) = Some(srv.clone());
     set(|j| (j.phase, j.done_bytes, j.total_bytes) = ("download", 0, total));
     let r = install(e, &srv, &url, new_base);
@@ -1174,8 +1196,8 @@ fn poll(srv: &Serving, tid: &str, cid: &str, task: u8, fresh: bool, patch_before
         if CANCEL.load(Ordering::SeqCst) {
             return Err("cancelled".into());
         }
-        // The /pkg URL is closed in rest mode and its grace: no installer call, and only awake time counts.
-        if crate::shutdown::sleeping() {
+        // The /pkg URL is closed in rest mode, its grace, and until rebind opens PORT again: no installer call, and only awake time counts.
+        if crate::shutdown::resting() {
             srv.live().last = Instant::now();
             native.2 = Instant::now();
             deadline = deadline.map(|_| Instant::now() + START_TIMEOUT);
@@ -1283,4 +1305,74 @@ fn patch_files(tid: &str) -> Vec<Option<Stamp>> {
         paths.push(Path::new(root).join(tid).join("patch.pkg"));
     }
     paths.iter().map(|p| stamp(p).ok().filter(|s| s.2 > 0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn slot_hung_distinguishes_cancelled_from_timed_out() {
+        let now = Instant::now();
+        let active = Slot { id: 1, key: APPINST, step: "a", left: false, until: None };
+        assert!(!slot_hung(&active, now));
+
+        let cancelled_with_budget = Slot { id: 2, key: APPINST, step: "a", left: true, until: Some(now + Duration::from_secs(60)) };
+        assert!(!slot_hung(&cancelled_with_budget, now));
+        assert!(slot_hung(&cancelled_with_budget, now + Duration::from_secs(60)));
+
+        let timed_out = Slot { id: 3, key: APPINST, step: "a", left: true, until: Some(now) };
+        assert!(slot_hung(&timed_out, now));
+    }
+
+    #[test]
+    fn cancelled_bounded_step_does_not_fail_next_queued_step_before_deadline() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            stop2.store(true, Ordering::SeqCst);
+        });
+        let r1 = bounded_late(
+            "test_cancel_key",
+            "step_a",
+            "PPSA00001",
+            Duration::from_secs(5),
+            &|| stop.load(Ordering::SeqCst),
+            || {
+                std::thread::sleep(Duration::from_millis(250));
+                1u32
+            },
+            |_| {},
+        );
+        stopper.join().unwrap();
+        assert!(r1.is_err(), "cancelled step must return Err");
+
+        let r2 = bounded("test_cancel_key", "step_b", "PPSA00001", Duration::from_secs(5), || 7u32);
+        assert_eq!(r2, Ok(7));
+    }
+
+    #[test]
+    fn timed_out_bounded_step_still_fails_next_step_immediately() {
+        let r1 = bounded_late(
+            "test_timeout_key",
+            "hung_step",
+            "PPSA00001",
+            Duration::from_millis(60),
+            &|| false,
+            || {
+                std::thread::sleep(Duration::from_millis(500));
+                1u32
+            },
+            |_| {},
+        );
+        assert!(r1.is_err());
+
+        let t0 = Instant::now();
+        let r2 = bounded("test_timeout_key", "next_step", "PPSA00001", Duration::from_secs(5), || 9u32);
+        assert!(r2.is_err());
+        assert!(r2.unwrap_err().contains("hung_step is still running"));
+        assert!(t0.elapsed() < Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(550));
+    }
 }
