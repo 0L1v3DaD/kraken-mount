@@ -33,13 +33,13 @@ pub struct Probe {
 }
 
 /// The game folder in a tree's file list: its root, else the first such folder directly inside it.
-fn game_of(files: &[String]) -> Option<String> {
-    let has = |p: String| files.iter().any(|f| *f == p);
+fn game_of<S: AsRef<str>>(files: &[S]) -> Option<String> {
+    let has = |p: String| files.iter().any(|f| f.as_ref() == p);
     let is_game = |d: &str| has(format!("{d}eboot.bin")) && (param_of(files, d, "param.json").is_some() || param_of(files, d, "param.sfo").is_some());
     if is_game("") {
         return Some(String::new());
     }
-    let mut dirs: Vec<&str> = files.iter().filter_map(|f| f.split_once('/').map(|(d, _)| d))
+    let mut dirs: Vec<&str> = files.iter().filter_map(|f| f.as_ref().split_once('/').map(|(d, _)| d))
         .filter(|d| !d.starts_with('.')).collect();
     dirs.sort_unstable();
     dirs.dedup();
@@ -47,10 +47,12 @@ fn game_of(files: &[String]) -> Option<String> {
 }
 
 /// `<d>sce_sys/<name>` in `files`, the exact name first, then any letter case (as `scan::ci_path`).
-fn param_of<'a>(files: &'a [String], d: &str, name: &str) -> Option<&'a String> {
+fn param_of<'a, S: AsRef<str>>(files: &'a [S], d: &str, name: &str) -> Option<&'a str> {
     let exact = format!("{d}sce_sys/{name}");
-    files.iter().find(|f| **f == exact)
-        .or_else(|| files.iter().find(|f| f.strip_prefix(d).is_some_and(|r| r.eq_ignore_ascii_case(&format!("sce_sys/{name}")))))
+    let rel = format!("sce_sys/{name}");
+    files.iter().find(|f| f.as_ref() == exact)
+        .or_else(|| files.iter().find(|f| f.as_ref().strip_prefix(d).is_some_and(|r| r.eq_ignore_ascii_case(&rel))))
+        .map(AsRef::as_ref)
 }
 
 pub(crate) fn open(image: &Path, fs: Fs) -> ps5upload_fpkg::Result<(Box<dyn SourceTree>, Option<String>)> {
@@ -84,12 +86,24 @@ fn read(image: &Path, fs: Fs) -> io::Result<Probe> {
             bad(m.strip_prefix(&label).map(str::to_string).unwrap_or(m))
         }
     })?;
-    let files: Vec<String> = tree.files().iter().map(|f| f.path.clone()).collect();
-    let game = game_of(&files).ok_or_else(|| bad("no game folder (eboot.bin + sce_sys/param.json or param.sfo) in the image".into()))?;
-    let prefix = if game.is_empty() { String::new() } else { format!("{game}/") };
+    // Borrow paths without cloning the entire file list (saves ~3N allocs & several MiB peak RSS).
+    let (game, json_path, sfo_path, zstd, lz4) = {
+        let entries = tree.files();
+        let files: Vec<&str> = entries.iter().map(|f| f.path.as_str()).collect();
+        let game = game_of(&files).ok_or_else(|| bad("no game folder (eboot.bin + sce_sys/param.json or param.sfo) in the image".into()))?;
+        let prefix = if game.is_empty() { String::new() } else { format!("{game}/") };
+        let json_path = param_of(&files, &prefix, "param.json").map(str::to_string);
+        let sfo_path = param_of(&files, &prefix, "param.sfo").map(str::to_string);
+        let has = |name: &str| {
+            let want = format!("{prefix}{name}");
+            files.iter().any(|&f| f == want)
+        };
+        let (zstd, lz4) = (has("ampr_zstd.index"), has("ampr_assets.index"));
+        (game, json_path, sfo_path, zstd, lz4)
+    };
     // The file's bytes (capped); an I/O error stays one, so probe() retries it next pass.
-    let mut get = |path: &String| -> io::Result<Vec<u8>> {
-        let size = tree.files().iter().find(|f| f.path == *path).map_or(0, |f| f.size);
+    let mut get = |path: &str| -> io::Result<Vec<u8>> {
+        let size = tree.files().iter().find(|f| f.path == path).map_or(0, |f| f.size);
         if size > MAX_PARAM_BYTES {
             return Err(bad(format!("{path}: {size} bytes")));
         }
@@ -100,8 +114,8 @@ fn read(image: &Path, fs: Fs) -> io::Result<Probe> {
     };
     // param.json when scan::parse_param accepts it (a PS4 package's holds no titleId), else param.sfo, else
     // the param.json bytes (their error shows).
-    let json = param_of(&files, &prefix, "param.json").map(&mut get).transpose()?;
-    let param = match (json, param_of(&files, &prefix, "param.sfo")) {
+    let json = json_path.as_deref().map(&mut get).transpose()?;
+    let param = match (json, sfo_path.as_deref()) {
         (Some(j), _) if crate::scan::parse_param(&j).is_ok() => j,
         (j, Some(sfo)) => match get(sfo) {
             Ok(s) => s,
@@ -110,8 +124,6 @@ fn read(image: &Path, fs: Fs) -> io::Result<Probe> {
         (Some(j), None) => j,
         (None, None) => return Err(bad("no sce_sys/param.json or param.sfo".into())),
     };
-    let has = |name: &str| files.iter().any(|f| *f == format!("{prefix}{name}"));
-    let (zstd, lz4) = (has("ampr_zstd.index"), has("ampr_assets.index"));
     Ok(Probe { game, param, inner, zstd, lz4 })
 }
 

@@ -125,6 +125,15 @@ pub(crate) struct OuterFile {
 }
 
 impl OuterFile {
+    #[cfg(test)]
+    pub(crate) fn test_identity(size: u64) -> Self {
+        let blocks = size.div_ceil(BLOCK);
+        OuterFile {
+            size,
+            geo: Geometry { pfs_offset: 0, blocks },
+            map: (0..blocks as u32).collect(),
+        }
+    }
     /// Map `node`'s blocks: the 12 direct slots, then each indirect level in turn.
     pub fn map<R: PRead>(io: &R, geo: &Geometry, node: &Dinode, what: &str) -> Result<Self, Error> {
         let need = node.size.div_ceil(BLOCK);
