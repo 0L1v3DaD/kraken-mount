@@ -1394,13 +1394,17 @@ impl Watcher {
         }
     }
 
+    fn has_title(&self, tid: &str) -> bool {
+        self.titles.lock().unwrap_or_else(|e| e.into_inner()).contains(tid)
+    }
+
     fn on_exec(&mut self, pid: libc::pid_t) {
         if self.pending.iter().any(|p| p.0 == pid) {
             return;
         }
         match title_of(pid) {
             Some(tid) => {
-                if self.titles().contains(&tid) {
+                if self.has_title(&tid) {
                     self.attach(pid, &tid);
                 }
             }
@@ -1413,6 +1417,9 @@ impl Watcher {
 
     /// SMP: exec pids whose title id was not known yet are repolled until they get one.
     fn poll_pending(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
         let now = now_ms();
         let mut found = Vec::new();
         self.pending.retain(|&(pid, deadline)| match title_of(pid) {
@@ -1422,11 +1429,15 @@ impl Watcher {
             }
             None => now < deadline && alive(pid),
         });
-        let titles = self.titles();
+        if found.is_empty() {
+            return;
+        }
+        {
+            let titles = self.titles.lock().unwrap_or_else(|e| e.into_inner());
+            found.retain(|(_, tid)| titles.contains(tid));
+        }
         for (pid, tid) in found {
-            if titles.contains(&tid) {
-                self.attach(pid, &tid);
-            }
+            self.attach(pid, &tid);
         }
     }
 
