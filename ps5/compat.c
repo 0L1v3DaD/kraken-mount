@@ -53,11 +53,11 @@ static void km_spin_sleep_1ms(void) {
     register long rax __asm__("rax") = 240; /* SYS_nanosleep */
     register const void *rdi __asm__("rdi") = &ts;
     register void *rsi __asm__("rsi") = 0;
-    /* FreeBSD amd64 syscallret writes td_retval[1] into %rdx on success, so %rdx is clobbered. */
+    /* FreeBSD amd64 returns td_retval[1] in rdx and does not keep r8-r10: all clobbered. */
     __asm__ __volatile__("syscall"
         : "+a"(rax)
         : "D"(rdi), "S"(rsi)
-        : "rcx", "rdx", "r11", "cc", "memory");
+        : "rcx", "rdx", "r8", "r9", "r10", "r11", "cc", "memory");
 #else
     sched_yield();
 #endif
