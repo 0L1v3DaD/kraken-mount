@@ -389,8 +389,10 @@ until the manifest changes). Toasts follow the console language, not `ui_lang`.
 - Module name case (`repair_module_case`, SMP `repair_module_case_for_source`; once per run per folder, from
   `cache::check` before the build): in a folder game (not an image) and a backport on a writable UFS/BFS under `/data`
   or `/mnt/ext0|1`, a `*.prx`/`*.sprx` whose name differs only in case from its built name (`module_name`) is hard
-  linked to that name (lowercase extension), then unlinked; never over another file. A module modified in the last
-  60 s (mtime) defers the folder to the next pass. Each rename or failure is logged with the title id.
+  linked to that name (lowercase extension), then unlinked (rolling back the link if unlink fails; falling back to
+  `rename` after a `symlink_metadata` check when `link` fails with `EOPNOTSUPP`, e.g. BFS on `/mnt/ext1`); never over
+  a distinct file. A module modified in the last 60 s (mtime) or any rename failure defers the folder to the next pass
+  instead of latching it done. Each rename or failure is logged with the title id.
 - Purge (settings): delete caches of titles not in the library (`register::unmount_title` first, `ps4fake::unmount` for a `.done`
   kind `ps4pkg`, whose registration stays as a folder title's does;
   a dir whose unmount fails is skipped and logged), empty and rebuild the rest. An installed title (`installed::copy_in`
