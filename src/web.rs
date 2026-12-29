@@ -198,8 +198,19 @@ fn kind_json(kind: Kind) -> (&'static str, Option<&'static str>) {
     }
 }
 
-/// One entry per `exclude` path; a path that is not a readable game has nulls.
-fn hidden_json(exclude: &[String]) -> Vec<serde_json::Value> {
+/// One entry per `exclude` path; a path that is not a readable game has nulls. Then the hidden installed games.
+fn hidden_json(state: &State) -> Vec<serde_json::Value> {
+    let (exclude, tids) = {
+        let s = state.settings.lk();
+        (s.exclude.clone(), s.hidden_installed.clone())
+    };
+    let installed: Vec<_> = tids.iter().map(|t| {
+        // Not in the library (uninstalled, its drive is off, no scan yet): still listed, so it can be unhidden.
+        let g = state.source(t);
+        serde_json::json!({"path": g.as_ref().map_or(format!("/user/app/{t}"), |s| s.path.to_string_lossy().into_owned()), "title_id": t,
+            "title_name": g.as_ref().map(|s| &s.title_name), "version": g.as_ref().map(|s| &s.version), "kind": "installed", "packing": null,
+            "image": null, "drive": g.as_ref().map(|s| &s.drive), "size": g.as_ref().map(|s| s.size), "installed": true})
+    }).collect();
     exclude.iter().map(|p| match crate::scan::read_source(Path::new(p)) {
         Some(s) => {
             let (kind, packing) = kind_json(s.kind);
@@ -208,7 +219,7 @@ fn hidden_json(exclude: &[String]) -> Vec<serde_json::Value> {
         }
         None => serde_json::json!({"path": p, "title_id": null, "title_name": null, "version": null,
             "kind": null, "packing": null, "image": null, "drive": null, "size": null}),
-    }).collect()
+    }).chain(installed).collect()
 }
 
 /// One row of the Install screen's lists (GET /api/install); `path` is also its id.
@@ -293,7 +304,7 @@ fn ver_less(a: &str, b: &str) -> bool {
     x < y
 }
 
-/// Delete, hide and uninstall refuse the console's own install (register::uninstall would remove it).
+/// Delete and games/uninstall refuse the console's own install (register::uninstall would remove it).
 fn installed_refusal(src: &Source) -> Option<&'static str> {
     (src.kind == Kind::Installed || crate::scan::installed_pkg(src)).then_some("an installed game: uninstall it from the console's menu")
 }
@@ -854,8 +865,7 @@ fn route(state: &Arc<State>, head: &str, body: &[u8], loopback: bool) -> Reply {
         ("POST", p) if p.starts_with("/api/sizes/") => duplicate_size(state, &p["/api/sizes/".len()..], body),
         ("GET", p) if p.starts_with("/api/report/") => report(state, &p["/api/report/".len()..]),
         ("GET", "/api/hidden") => {
-            let exclude = state.settings.lk().exclude.clone();
-            reply(200, "application/json", serde_json::Value::from(hidden_json(&exclude)).to_string())
+            reply(200, "application/json", serde_json::Value::from(hidden_json(state)).to_string())
         }
         ("GET", "/api/settings") => {
             let v = config::to_json(&state.settings.lk());
@@ -1041,6 +1051,8 @@ fn post_settings(state: &Arc<State>, body: &[u8]) -> Reply {
     if v.get("include").is_none() {
         s.include.clone_from(&file.include);
     }
+    // Only Hide and Unhide change it: they write app.db too.
+    s.hidden_installed.clone_from(&file.hidden_installed);
     if v.get("playgo_off").is_none() {
         s.playgo_off.clone_from(&file.playgo_off);
     }
@@ -1302,6 +1314,8 @@ fn api_state(state: &State) -> Vec<u8> {
         // The title has an installed copy (that row itself, or a Kraken source it beat).
         let have = installed.get(g.src.title_id.as_str());
         v["installed"] = have.is_some().into();
+        // Every row of the title: the library leaves them out.
+        v["hidden"] = settings.hidden_installed.contains(&g.src.title_id).into();
         // The game sheet's ampr-emu-ng switch: installed rows and plain folders (null on the others).
         let installed_row = g.src.kind == Kind::Installed || crate::scan::installed_pkg(&g.src);
         // Its package carries its own ampr emulator: always through ng, the switch locked on.
@@ -2094,6 +2108,8 @@ fn uninstall_title(state: &State, tid: &str, src: &Source, body: &[u8]) -> Reply
         return reply(500, "text/plain", e.to_string());
     }
     log!("{tid}: uninstalled {}", src.path.display());
+    // A hidden game: a later install shows again. A failure is logged and leaves it on the Hidden screen.
+    let _ = unhide_installed(state, &[tid.to_string()]);
     crate::installed::unmark(tid);
     register::forget(tid);
     state.titles.lk().remove(tid);
@@ -2249,13 +2265,16 @@ fn uninstall_keep(state: &State, tid: &str, expect: Option<&[u8]>) -> Result<ser
         log!("{tid}: hid the duplicate {}", dup.origin().display());
         return Ok(serde_json::json!({}));
     }
-    if let Some(msg) = installed_refusal(&src) {
-        log!("{tid}: uninstall refused: {path} is the console's install");
-        return Err(fail(409, libc::EPERM, msg));
-    }
     if let Some(b) = expect.filter(|b| !b.is_empty() && *b != src.path.as_os_str().as_encoded_bytes()) {
         log!("{tid}: hide refused: asked for {:?}, library source is {path}", String::from_utf8_lossy(b));
         return Err(fail(409, libc::EBUSY, "the library changed; reopen the game and try again"));
+    }
+    if let Some(msg) = installed_refusal(&src) {
+        if expect.is_some() {
+            return hide_installed(state, tid);
+        }
+        log!("{tid}: uninstall refused: {path} is the console's install");
+        return Err(fail(409, libc::EPERM, msg));
     }
     // As auto-remove: an installed copy of this title id (or one we did not stage) is never uninstalled.
     // Hide of a title never staged (first build failed or pending) only excludes it.
@@ -2325,6 +2344,47 @@ fn uninstall_keep(state: &State, tid: &str, expect: Option<&[u8]>) -> Result<ser
     state.wake();
     log!("{tid}: uninstalled from the web API, {path} kept and excluded");
     Ok(serde_json::json!({}))
+}
+
+/// Hide of an installed game: only its home-screen icon goes (app.db). It stays in the scan, so its launch overlay
+/// works and no other copy of the title is registered over it; the lists leave it out.
+fn hide_installed(state: &State, tid: &str) -> Result<serde_json::Value, Fail> {
+    let failed = |e: std::io::Error| {
+        log!("{tid}: hide: {e}");
+        fail(500, libc::EIO, e.to_string())
+    };
+    let one = [tid.to_string()];
+    register::backup_app_db().map_err(failed)?;
+    // Listed only once hidden: a failed write leaves nothing for register::keep_hidden to act on.
+    let n = register::set_visible(&one, false).map_err(failed)?;
+    if let Err(e) = change_settings(state, &format!("{tid}: hide"), |s| set_member(&mut s.hidden_installed, tid, true)) {
+        if let Err(e) = register::set_visible(&one, true) {
+            log!("{tid}: hide: icon not shown again: {e}");
+        }
+        return Err(save_fail(e));
+    }
+    log!("{tid}: installed game hidden ({n} row(s) in app.db)");
+    Ok(serde_json::json!({}))
+}
+
+/// Puts hidden installed games back on the home screen and in the library. Off the list first: the scan
+/// loop hides what is on it (register::keep_hidden).
+fn unhide_installed(state: &State, tids: &[String]) -> Result<bool, Fail> {
+    let change = |on: bool| change_settings(state, "unhide", |s| tids.iter().fold(false, |c, t| set_member(&mut s.hidden_installed, t, on) | c));
+    if !change(false).map_err(save_fail)? {
+        return Ok(false);
+    }
+    match register::set_visible(tids, true) {
+        Ok(n) => {
+            log!("{}: installed game shown again ({n} row(s) in app.db)", tids.join(","));
+            Ok(true)
+        }
+        Err(e) => {
+            log!("{}: unhide: {e}", tids.join(","));
+            let _ = change(true);
+            Err(fail(500, libc::EIO, e.to_string()))
+        }
+    }
 }
 
 /// POST /api/hidden/delete, body = an `exclude` path that is a readable game (scan::read_source): its
@@ -2503,9 +2563,17 @@ fn scanpath(state: &State, body: &[u8]) -> Reply {
     }
 }
 
-/// POST /api/unhide, body = an `exclude` path: as /api/v1/manual/add; 404 when it was not excluded.
+/// POST /api/unhide, body = an `exclude` path: as /api/v1/manual/add; or the title id of a hidden installed
+/// game. 404 when it was not hidden.
 fn unhide(state: &State, body: &[u8]) -> Reply {
     let Ok(path) = std::str::from_utf8(body) else { return reply(400, "text/plain", "path: expected UTF-8") };
+    if crate::scan::valid_tid(path) {
+        return match unhide_installed(state, &[path.to_string()]) {
+            Ok(true) => no_content(),
+            Ok(false) => reply(404, "text/plain", "not hidden"),
+            Err(f) => f.text(),
+        };
+    }
     let b = Obj::from_iter([("path".to_string(), path.into())]);
     match manual(state, &b, false) {
         Ok(v) if v["changed"] == true => no_content(),
@@ -2515,6 +2583,11 @@ fn unhide(state: &State, body: &[u8]) -> Reply {
 }
 
 fn unhide_all(state: &State) -> Reply {
+    let tids = state.settings.lk().hidden_installed.clone();
+    let shown = match unhide_installed(state, &tids) {
+        Ok(b) => b,
+        Err(f) => return f.text(),
+    };
     let mut n = 0;
     let r = change_settings(state, "unhide all", |s| {
         n = s.exclude.len();
@@ -2526,6 +2599,7 @@ fn unhide_all(state: &State) -> Reply {
             log!("{n} paths removed from the excluded paths from the web UI");
             no_content()
         }
+        Ok(false) if shown => no_content(),
         Ok(false) => reply(404, "text/plain", "not hidden"),
         Err(e) => save_fail(e).text(),
     }
@@ -2677,8 +2751,11 @@ fn v1(state: &State, route: &str, body: &[u8]) -> Reply {
 
 /// Library titles (no duplicates) in SMP's games shape.
 fn v1_games(state: &State) -> serde_json::Value {
-    let games: Vec<Game> = state.games.lk().iter().filter(|g| g.status != "duplicate").cloned().collect();
-    let overlay_off = state.settings.lk().overlay_off.clone();
+    let (overlay_off, hidden) = {
+        let s = state.settings.lk();
+        (s.overlay_off.clone(), s.hidden_installed.clone())
+    };
+    let games: Vec<Game> = state.games.lk().iter().filter(|g| g.status != "duplicate" && !hidden.contains(&g.src.title_id)).cloned().collect();
     let list: Vec<_> = games.iter().zip(presence(&games)).map(|(g, flags)| v1_game(g, flags, &overlay_off)).collect();
     serde_json::json!({"count": list.len(), "games": list})
 }

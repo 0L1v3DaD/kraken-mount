@@ -162,6 +162,7 @@ ps4mount's own output. `src/ps4fake.rs` calls it (PS4 fake install, below); `sfo
 | `/data/krakenmount/network.json` | saved network storages (0600; passwords and the FLINK pairing secrets in it, never returned by the API), see Network storages and NTFS |
 | `/data/krakenmount/connect/node.key` | this console's FLINK identity for Dump Forge pairing (32 random bytes, 0600, made on first use) |
 | `/data/krakenmount/installing/<TID>` | empty marker of a base install handed to the console installer and not reported done yet (Installed games) |
+| `/data/krakenmount/app.db.bak` | checked copy of the console's `app.db` from before the last Hide of an installed game (Installed games); never restored by Kraken Mount |
 
 ## Drives and scan roots (`src/storage.rs`)
 Drives: `/data` (label "Internal") always, plus each of `/mnt/usb0..7` ("USB n+1") and
@@ -222,6 +223,7 @@ A flat TOML subset: `key = value` with strings, `true`/`false`, integers and arr
 | `ampr_installed_on`, `ampr_installed_off` | [] | arrays of title ids that override `ampr_installed` for one installed game (on wins when listed in both). Per game from `POST /api/ng/<TID>`: the global value clears the title's entry |
 | `install_delete_source` | false | delete the source `.pkg` once the console reports its install done (the checks of `/api/delete`'s source delete: inside a scan root, no symlink, a `.pkg`); the Install screen's checkbox and a Settings switch |
 | `files_installed` | false | the Files tab shows the installed games folder `/user/app` under `/data`, and copy and unpack read from it and from `/mnt/extN/user/app`; nothing there is ever changed (see Files). Read per request |
+| `hidden_installed` | [] | array of title ids of installed games hidden from the home screen and the library (see Installed games). Changed only by Hide and Unhide: `POST /api/settings` keeps the file's list, and an id taken out by hand stays off the home screen |
 | `add_emulators` | true | add the bundled DLC (dlc_emu) and PlayGo (pgo_stub) emulators to a game's fakelib when it needs them and ships none (a change only refreshes `fakelib/`) |
 | `playgo_off` | [] | array of title ids (`playgo_off = ["PPSA01556"]`) that get no bundled PlayGo stub: pgo_stub is neither added nor upgraded, a `libScePlayGo.sprx` the game or backport ships stays as shipped; the dlc_emu set is unaffected. Per game from the UI (`POST /api/playgo/<TID>`); a change only refreshes `fakelib/` |
 | `overlay_off` | [] | array of title ids whose cache gets an empty `fakelib/`, so launch mounts no overlay: not the game's or backport's fakelib, not ampr-emu-ng, not the emulators; the launch watcher then mounts nothing in its sandbox but the read-only fonts (no `/data`, USB or writable `/app0`; any other empty `fakelib/` gets them, see Launch): the title runs as registered; an installed title's backport redirects into `/app0` still apply (see Launch). Folder and installed games only: a Kraken-mounted pkg needs ampr-emu-ng's pkg mode, so the web refuses it for a pkg (409) and a pkg source of a listed title keeps its fakelib. Set only by launchers (`/api/v1/games/fakelib`, e.g. Playden for its titles): the game sheet has no switch; a change only refreshes `fakelib/` |
@@ -829,8 +831,17 @@ ponytail).
 Retail badge (`retail_header`): the first 8 bytes of `app.pkg` (ext copy: `<dir>/app.pkg` if present, else not
 retail) start with `\x7FFIH` and byte 5 (the signed byte) is not 0x00; debug FPKGs carry 0x00. Unreadable or
 another magic: not retail.
-Installed titles are never deleted or hidden by Kraken Mount, and uninstalled only through `/api/uninstall`
-(the console's own uninstall): `/api/delete`, `/api/hide` and `games/uninstall` answer 409 for them; Launch and the backport delete stay allowed.
+Installed titles are never deleted by Kraken Mount, and uninstalled only through `/api/uninstall`
+(the console's own uninstall): `/api/delete` and `games/uninstall` answer 409 for them; Launch and the backport delete stay allowed.
+Hide (`web.rs` `hide_installed`, PS5 and PS4 titles): app.db is copied to `app.db.bak` and the copy checked (`quick_check`; a
+failure refuses the Hide), `visible` in every user's `tbl_iconinfo_<uid>` is set to 0 (`register::set_visible`, `ps5/appdb.c`
+`km_sqlite_set_visible`: one transaction, only rows with another value), then the title joins `hidden_installed` (a failed save sets `visible` back).
+Nothing else of the title changes, and it stays in the scan: its cache and launch overlay work, and it still wins over other copies
+of its title id. Every row of the title id has `hidden` in the state, and the Library leaves these out. The console sets `visible` again
+when the game starts: `register::keep_hidden` hides the listed titles again at the end of a scan pass (each minute while scanning
+is off) when app.db or the list changed, so never while a game runs. Unhide takes the title off the list, then sets
+`visible` to 1; a failed write puts it back. `/api/uninstall` unhides too. A listed title that is not installed stays
+on the Hidden screen, and another copy of its title id is hidden too until Unhide.
 
 ## Install (`src/install.rs`, `ps5/installer.c`)
 What: a library FPKG game (`game`; `update` when the title is already installed: the `.pkg` duplicate of an
@@ -1120,7 +1131,7 @@ pub fn strs(v: &serde_json::Value, n: usize) -> Option<Vec<String>>; pub fn hex(
 pub const CONFIG_PATH: &str = "/data/krakenmount/config.toml";
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings { pub scan_paths: Vec<String>, pub exclude: Vec<String>, pub include: Vec<String>, pub inject_ampr: bool,
-  pub ampr_installed: bool, pub ampr_installed_on: Vec<String>, pub ampr_installed_off: Vec<String>, pub install_delete_source: bool, pub files_installed: bool, pub add_emulators: bool,
+  pub ampr_installed: bool, pub ampr_installed_on: Vec<String>, pub ampr_installed_off: Vec<String>, pub install_delete_source: bool, pub files_installed: bool, pub hidden_installed: Vec<String>, pub add_emulators: bool,
   pub playgo_off: Vec<String>, pub overlay_off: Vec<String>, pub ampr_off: Vec<String>, pub ampr_auto_update: bool,
   pub backports: bool, pub scan_interval_secs: u64, pub stability_wait_secs: u64, pub scan_depth: u8, pub low_space_gb: u64,
   pub auto_remove_missing: bool, pub auto_remove_delay_secs: u64, pub notify: bool, pub log: bool, pub debug: bool, pub web_ui: String,
@@ -1242,6 +1253,9 @@ pub fn spawn_snd0info(title_id: &str, delay_ms: u64);    // set_snd0info on its 
 pub fn sync_snd0info_if_changed(tids: &std::collections::HashSet<String>); // one UPDATE for the non-installed titles when app.db/wal mtime or size changed
 pub fn mount(title_id: &str, app0: &std::path::Path, backport: Option<&std::path::Path>) -> std::io::Result<()>;
 pub fn drop_cache_layer(title_id: &str) -> std::io::Result<bool>; // our cache nullfs off the top of /system_ex/app/<TID>, never forced (Purge of an installed title); true when one came off
+pub fn backup_app_db() -> std::io::Result<()>;            // checked copy to app.db.bak
+pub fn set_visible(tids: &[String], visible: bool) -> std::io::Result<i32>; // home-screen icons for every user; rows changed
+pub fn keep_hidden(list: impl FnOnce() -> Vec<String>);  // hides `hidden_installed` again when app.db or the list changed
 pub fn uninstall_blocked(tid: &str) -> std::io::Result<bool>; // app.db has `uninstallable = 0` for the title; Err when app.db is unreadable (/api/uninstall refuses)
 pub fn mount_over_install(title_id: &str, app0: &std::path::Path) -> std::io::Result<()>; // scan::installed_pkg: our nullfs; on top of a layer of the system's (never unmounted), a stale one of ours replaced; a statfs error on a mount point falls back to the mount table (#145), and only an unreadable table is refused
 pub fn remount(title_id: &str, app0: &std::path::Path, backport: Option<&std::path::Path>) -> std::io::Result<()>; // moved folder: whole stack
@@ -1428,6 +1442,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   registered: bool (`register::registered`; for `ps4pkg` `ps4fake::registered`: staged param.json files and the TID in app.db's tbl_contentinfo, query cached while app.db's stamp holds, see Registered check),
   mounted: bool (`/system_ex/app/<TID>` is a mount point, one mount table per request; for `ps4pkg` `ps4fake::mounted`), source_present: bool (the source path exists),
   overlay_off: bool (listed in `overlay_off` and a folder or installed source),
+  hidden: bool (the title is in `hidden_installed`; the UI leaves the row out of the Library),
   installed: bool (the title has an installed copy: on the installed row and on the sources it beat), installed_version: that copy's version|null,
   ng_forced: bool (an installed row whose `app.pkg` carries its own ampr emulator, `scan::own_ampr`: runs through ng
   whatever the switch says; the sheet locks the switch on and highlights why in its hint),
@@ -1441,7 +1456,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   kind and version), the PlayGo stub (on, off, or not added), the last crash, and the last 40 lines of
   the log tail (64 KiB) that contain the title id; 404 for an invalid or absent library title.
   The game sheet's Report button opens it.
-- `GET /api/hidden` -> `[{path, title_id, title_name, version, kind, packing, image, drive, size}]`, one per `exclude` entry, read by `scan::read_source` on request (the UI asks when the Hidden tab opens and after hide/unhide, never per poll); all but `path` null when it is not a readable game.
+- `GET /api/hidden` -> `[{path, title_id, title_name, version, kind, packing, image, drive, size}]`, one per `exclude` entry, read by `scan::read_source` on request (the UI asks when the Hidden tab opens and after hide/unhide, never per poll); all but `path` null when it is not a readable game. Then one per `hidden_installed` title, with `installed: true` and `kind: "installed"` (name, version, drive and size null while it is not in the library).
 - `GET /api/settings` -> settings JSON; `POST /api/settings` (JSON body, any subset of the keys) -> merged
   over the current `config.toml` (a missing key keeps the file's value, lists not sent stay verbatim; the UI
   sends only changed keys), save,
@@ -1499,7 +1514,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   answers 409 `the game is being uninstalled` (checked and enqueued under the same lock the uninstall sets before its queue check).
 - `POST /api/delete/<TID>`, body: the source path the UI showed (the game's `path`) -> 204 on success,
   404 for an invalid or absent library title, 409 `an installed game: uninstall it from the console's menu` for an
-  installed title (`installed_refusal`; also `/api/hide` and `games/uninstall`), 409 while the scan loop is in a pass (it holds
+  installed title (`installed_refusal`; also `games/uninstall`), 409 while the scan loop is in a pass (it holds
   `State::work` for scan, purge, build and register; delete only try-locks it), when the body is not
   the current library source, while a game runs, this title builds, the source path is unsafe,
   its title mount cannot be unmounted (a `ps4pkg` title: `ps4fake::remove` fails, also for Hide and `/api/hidden/delete`; the `.pkg` is then deleted as a `pkg` source), or the source is the running or a queued install job (`the package is
@@ -1521,6 +1536,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
   (`change_settings`, scan woken), the row dropped, 204; the library copy stays registered. The Library's
   Duplicates chip (shown while the state lists a `duplicate`; All and the kind chips list them too) lists only these
   rows; their game sheets have Rebuild (per title, so the library copy's cache), Hide and Delete.
+  An installed game: `hide_installed` (see Installed games), 204, 500 when app.db cannot be copied or written.
 - `POST /api/hidden/delete`, body: an `exclude` path that `scan::read_source` reads as a game (an image file through
   `image::probe`, not mounted) -> its source deleted (an image: `remove_image`, its mounts released first; its
   registered source is a game folder in its mount, `image::holds`)
@@ -1547,8 +1563,8 @@ answers, and two copies would scan at once. The install fails and its marker mea
   192.0.2.1, `lan_ip`; nothing is sent; else the request's Host when it is a LAN IPv4) and its QR code (the `qrcode`
   crate, as ps5-dump-forge), 404 without either. Fetched each time Settings opens. Shown inside Settings > Appearance, after a separator on the right of its rows (hidden under 700px).
 - `POST /api/unhide`, body: an `exclude` path -> as `manual/add` (`manual`): off `exclude` (into `include` when a folder above it is still excluded), saved, scan woken, 204;
-  404 `not hidden` when it was not excluded, 400 for a path that is not absolute UTF-8, 500 when the save fails.
-- `POST /api/unhide-all` -> `exclude` emptied in one `change_settings` save, scan woken, 204; 404 when it was empty.
+  404 `not hidden` when it was not excluded, 400 for a path that is not absolute UTF-8, 500 when the save fails. A title id as the body: a hidden installed game (`unhide_installed`), 500 when app.db cannot be written.
+- `POST /api/unhide-all` -> `hidden_installed` unhidden, then `exclude` emptied in one `change_settings` save, scan woken, 204; 404 when both were empty.
 - `POST /api/files`, body: an absolute folder path, empty = the scan roots that exist -> `{path, parent, entries: [{name, path, dir, size, link, excluded, included}], truncated}`
   (the roots: `path` and `parent` null; `storage::scan_roots`, so a root on an empty USB/extended slot is left out), a port of ps5-dump-forge's `listing::list_dir`: folders first, then by name, at most 10,000 entries, non-UTF-8 and
   unreadable entries left out, a link listed by its own path (the one `exclude` sees), `excluded` = `scan::excluded`, `included` = the path's own `include` entry overrides an `exclude` entry above it (scanned now, skipped without it). 400 for a path that is not absolute
@@ -1579,7 +1595,7 @@ answers, and two copies would scan at once. The install fails and its marker mea
     "remove_manual_source", "uninstall_game", "rescan", "fakelib", "fakelib_unlisted", "reregister_missing", "game_info"]}`. A client
     checks a capability, not the version: `fakelib_unlisted` = `games/fakelib` takes a title not in the library yet;
     `reregister_missing` = a title uninstalled outside Kraken Mount registers again at the next pass, with no restart.
-  - `games` -> `{status, count, games: [{title_id, name, version, path, runtime_path (folder: path; pkg: ""; an image game: `path` is the image file, `runtime_path` its mount folder),
+  - `games` (without the `hidden_installed` titles) -> `{status, count, games: [{title_id, name, version, path, runtime_path (folder: path; pkg: ""; an image game: `path` is the image file, `runtime_path` its mount folder),
     source_type: "folder"|"pkg"|"installed", managed: true (installed: false), installed (= registered), mounted, source_available (= source_present),
     status (the Kraken status), error ("" when none), fakelib_mode: "full"|"disabled" (overlay_off, folder and installed sources only)}]}`; library
     titles only (no `duplicate` rows); the three flags as in `/api/state`.

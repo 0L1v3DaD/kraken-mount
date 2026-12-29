@@ -1290,6 +1290,7 @@ fn main() {
         // Scanning off (until restart): mounts stay, requests stay queued; /api/scanning wakes the loop.
         // ponytail: the soft drain and size recounts wait too, as the cache total did before.
         if state.scan_off.load(Ordering::SeqCst) {
+            register::keep_hidden(|| state.settings.lock().unwrap().hidden_installed.clone());
             state.busy.store(false, Ordering::SeqCst);
             state.wait(Duration::from_secs(60));
             continue;
@@ -1424,6 +1425,7 @@ fn main() {
         if !state.game_running() {
             install_staged(&state, &s, &mut staged, &mut registered, &mut failed);
             register::sync_snd0info_if_changed(&registered);
+            register::keep_hidden(|| state.settings.lock().unwrap().hidden_installed.clone());
         }
         if full_pass && full && !state.game_running() {
             auto_remove(&state, &s, &r, &mut timers, t0.elapsed().as_secs());

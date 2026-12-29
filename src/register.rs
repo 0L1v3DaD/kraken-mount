@@ -729,6 +729,72 @@ extern "C" {
     fn km_sqlite_exec1(path: *const c_char, sql: *const c_char, arg: *const c_char, err: *mut c_char, errlen: usize) -> i32;
     /// ps5/appdb.c: tbl_contentinfo's distinct title ids as "TID,TID,..." in `buf`; the count, or -1.
     fn km_sqlite_title_ids(path: *const c_char, buf: *mut c_char, buflen: usize, err: *mut c_char, errlen: usize) -> i32;
+    /// ps5/appdb.c: `visible` of the ",TID,TID," titles in every user's icon table; rows changed, or -1.
+    fn km_sqlite_set_visible(path: *const c_char, tids: *const c_char, visible: i32, err: *mut c_char, errlen: usize) -> i32;
+    /// ps5/appdb.c: a checked copy of the database in the new file `out`; 0, or -1.
+    fn km_sqlite_backup(path: *const c_char, out: *const c_char, err: *mut c_char, errlen: usize) -> i32;
+}
+
+const APP_DB_BACKUP: &str = "/data/krakenmount/app.db.bak";
+
+/// Copies app.db to [`APP_DB_BACKUP`] before a Hide changes it; an app.db that fails SQLite's check is an error.
+pub fn backup_app_db() -> io::Result<()> {
+    let tmp = format!("{APP_DB_BACKUP}.tmp");
+    let _ = fs::remove_file(&tmp);
+    let (path, out) = (CString::new(APP_DB)?, CString::new(tmp.as_str())?);
+    let mut msg = [0 as c_char; 256];
+    let rc = {
+        let _guard = APP_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { km_sqlite_backup(path.as_ptr(), out.as_ptr(), msg.as_mut_ptr(), msg.len()) }
+    };
+    if rc != 0 {
+        let _ = fs::remove_file(&tmp);
+        return Err(err(format!("app.db backup: {}", unsafe { CStr::from_ptr(msg.as_ptr()) }.to_string_lossy())));
+    }
+    fs::rename(&tmp, APP_DB_BACKUP)
+}
+
+/// Shows or hides the titles' icons for every console user. The caller holds APP_DB_LOCK.
+fn write_visible(tids: &[String], visible: bool) -> io::Result<i32> {
+    let (path, list) = (CString::new(APP_DB)?, CString::new(format!(",{},", tids.join(",")))?);
+    let mut msg = [0 as c_char; 256];
+    let rows = unsafe { km_sqlite_set_visible(path.as_ptr(), list.as_ptr(), visible.into(), msg.as_mut_ptr(), msg.len()) };
+    if rows < 0 {
+        return Err(err(format!("app.db: {}", unsafe { CStr::from_ptr(msg.as_ptr()) }.to_string_lossy())));
+    }
+    Ok(rows)
+}
+
+/// The home-screen icons of installed games (Hide and Unhide); nothing else of the title changes.
+pub fn set_visible(tids: &[String], visible: bool) -> io::Result<i32> {
+    let _guard = APP_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    write_visible(tids, visible)
+}
+
+/// The console shows an icon again when its game starts: hides the `hidden_installed` titles again when
+/// app.db or the list changed. `list` is read under the lock, so an Unhide in between is never undone.
+pub fn keep_hidden(list: impl FnOnce() -> Vec<String>) {
+    static LAST: Mutex<Option<(DbStamp, Vec<String>)>> = Mutex::new(None);
+    let _guard = APP_DB_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let tids = list();
+    if tids.is_empty() {
+        return;
+    }
+    // The stamp from before the write: our own change is looked at once more, a foreign one never missed.
+    let now = Some((app_db_stamp(), tids.clone()));
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if *last == now {
+        return;
+    }
+    match write_visible(&tids, false) {
+        Ok(n) => {
+            if n > 0 {
+                log!("{}: hidden from the home screen again ({n} row(s))", tids.join(","));
+            }
+            *last = now;
+        }
+        Err(e) => log!("{}: not hidden again: {e}", tids.join(",")),
+    }
 }
 
 /// The scan thread and the launch watcher both write app.db.

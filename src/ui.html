@@ -1956,6 +1956,7 @@ var KINDS = [
 ];
 // The grid's filter: Duplicates lists only the copies a library title beat; the others list them too.
 function inFilter(g) {
+  if (g.hidden) return false;
   if (filter === 'duplicate') return g.status === 'duplicate';
   // PS4: every PS4 title (the server's `ps4`), whatever its source (folder, image, installed, a .pkg to install).
   if (filter === 'ps4') return !!g.ps4;
@@ -2195,7 +2196,7 @@ function updateCover(c, g) {
 function renderChips(games) {
   var counts = { all: 0, pkg: 0, installed: 0, folder: 0, lz4: 0, zstd: 0, image: 0, ps4: 0, duplicate: 0 };
   games.forEach(function (g) {
-    if (!g || !g.title_id) return;
+    if (!g || !g.title_id || g.hidden) return;
     counts.all++;
     counts[gameKind(g)]++;
     if (g.ps4) counts.ps4++;
@@ -2613,7 +2614,7 @@ function renderBackports(games) {
   $('bpall').hidden = list.length < 2;
   $('bpoff').classList.toggle('show', off && !!list.length);
 }
-// Hidden screen: games hidden from the home screen (their path is in `exclude`), with Unhide.
+// Hidden screen: games hidden from the home screen (their path is in `exclude`; an installed one goes by its title id), with Unhide.
 function renderHidden(list) {
   list = Array.isArray(list) ? list : [];
   var box = $('hdlist'), key = list.map(function (g) { return g.path; }).join(';');
@@ -2626,7 +2627,7 @@ function renderHidden(list) {
       name.appendChild(el('b'));
       name.appendChild(el('span'));
       btn.type = del.type = 'button';
-      btn.onclick = function () { unhide(g.path); };
+      btn.onclick = function () { unhide(g.installed ? g.title_id : g.path); };
       del.onclick = function () { askDeleteHidden(g); };
       row.appendChild(name); row.appendChild(el('span', 'hdkind')); row.appendChild(el('code'));
       row.appendChild(btn); row.appendChild(del);
@@ -2645,7 +2646,7 @@ function renderHidden(list) {
     setText(r[3], t('unhide'));
     r[3].setAttribute('aria-label', t('unhide') + ' ' + (known ? gameName(g) : g.path));
     // Only a game Kraken Mount can read is deleted from here (web.rs delete_hidden).
-    r[4].hidden = !known;
+    r[4].hidden = !known || !!g.installed;
     setText(r[4], t('delete'));
     r[4].setAttribute('aria-label', t('delete') + ' ' + (known ? gameName(g) : g.path));
   });
@@ -3927,7 +3928,8 @@ function renderModal() {
   mi.hidden = !act;
   if (act) setText(mi, act.text);
   mi.disabled = !!mi._busy;
-  $('m-rebuild').hidden = $('m-hide').hidden = $('m-delete').hidden = installed || only;
+  $('m-rebuild').hidden = $('m-delete').hidden = installed || only;
+  $('m-hide').hidden = only;
   $('m-play').hidden = only;
   // A retail install starts only from its disc: no buttons, the disc card instead.
   var retail = installed && !!g.retail, running = isRunning(g);

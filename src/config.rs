@@ -23,6 +23,8 @@ pub struct Settings {
     pub install_delete_source: bool,
     /// The Files tab shows /user/app and copies from the console's app folders, read only (files.rs).
     pub files_installed: bool,
+    /// Title ids of installed games hidden from the home screen and the library (web.rs hide_installed).
+    pub hidden_installed: Vec<String>,
     pub add_emulators: bool,
     /// Title ids that get no bundled PlayGo stub (pgo_stub): not added, not upgraded.
     pub playgo_off: Vec<String>,
@@ -123,6 +125,7 @@ impl Default for Settings {
             ampr_installed_off: Vec::new(),
             install_delete_source: false,
             files_installed: false,
+            hidden_installed: Vec::new(),
             add_emulators: true,
             playgo_off: Vec::new(),
             overlay_off: Vec::new(),
@@ -167,6 +170,7 @@ const HELP: &[(&str, &str)] = &[
     ("ampr_installed_off", "title ids of installed games that run without ampr-emu-ng whatever ampr_installed says"),
     ("install_delete_source", "true = delete the source .pkg once the console reports its install done (Install tab)"),
     ("files_installed", "true = the Files tab shows the installed games folder /user/app; it and /mnt/extN/user/app can be copied and unpacked from, never changed"),
+    ("hidden_installed", "title ids of installed games hidden from the home screen and the library; change it with Hide and Unhide in the web UI (an id taken out here stays off the home screen)"),
     ("add_emulators", "true = add the bundled DLC (dlc_emu) and PlayGo (pgo_stub) emulators to a game's fakelib when it needs them and ships none (a change only refreshes fakelib/)"),
     ("playgo_off", "title ids that get no bundled PlayGo stub (pgo_stub): not added, not upgraded; a libScePlayGo.sprx the game ships stays (a change only refreshes fakelib/)"),
     ("overlay_off", "title ids (folder and installed games; a pkg game keeps its overlay) that get no fakelib overlay at launch: not the game's fakelib/, not ampr-emu-ng, not the emulators (a change only refreshes fakelib/)"),
@@ -251,6 +255,12 @@ fn set(s: &mut Settings, key: &str, v: &str) -> Result<(), String> {
             }
         }
         "ampr_installed_on" | "ampr_installed_off" => return Err(format!("expected a title id like PPSA01556, got {v:?}")),
+        "hidden_installed" if crate::scan::valid_tid(v) => {
+            if !s.hidden_installed.iter().any(|t| t == v) {
+                s.hidden_installed.push(v.to_string());
+            }
+        }
+        "hidden_installed" => return Err(format!("expected a title id like PPSA01556, got {v:?}")),
         "playgo_off" if crate::scan::valid_tid(v) => {
             if !s.playgo_off.iter().any(|t| t == v) {
                 s.playgo_off.push(v.to_string());
@@ -461,6 +471,8 @@ fn parse(text: &str) -> Settings {
                 s.scan_paths.clear(); // the array replaces the defaults (and an earlier scanpath line)
             } else if k == "playgo_off" {
                 s.playgo_off.clear(); // a later playgo_off line replaces an earlier one
+            } else if k == "hidden_installed" {
+                s.hidden_installed.clear();
             } else if k == "overlay_off" {
                 s.overlay_off.clear();
             } else if k == "ampr_installed_on" {
@@ -524,6 +536,10 @@ fn render(s: &Settings) -> String {
             "install_delete_source" => out += &format!("{k} = {}\n", s.install_delete_source),
             "files_installed" => out += &format!("{k} = {}\n", s.files_installed),
             "add_emulators" => out += &format!("{k} = {}\n", s.add_emulators),
+            "hidden_installed" => {
+                let items: Vec<String> = s.hidden_installed.iter().map(|t| toml_quote(t)).collect();
+                out += &format!("hidden_installed = [{}]\n", items.join(", "));
+            }
             "playgo_off" => {
                 let items: Vec<String> = s.playgo_off.iter().map(|t| toml_quote(t)).collect();
                 out += &format!("playgo_off = [{}]\n", items.join(", "));
@@ -637,6 +653,7 @@ pub fn to_json(s: &Settings) -> Value {
         "ampr_installed_off": s.ampr_installed_off,
         "install_delete_source": s.install_delete_source,
         "files_installed": s.files_installed,
+        "hidden_installed": s.hidden_installed,
         "add_emulators": s.add_emulators,
         "playgo_off": s.playgo_off,
         "overlay_off": s.overlay_off,
@@ -675,8 +692,8 @@ pub fn from_json(v: &Value) -> Result<Settings, String> {
     let mut s = Settings::default();
     for (k, val) in obj {
         let vals: Vec<&Value> = match (k.as_str(), val) {
-            ("scanpath" | "exclude" | "include" | "playgo_off" | "overlay_off" | "ampr_installed_on" | "ampr_installed_off" | "ampr_off" | "fan_games" | "image_sector", Value::Array(a)) => a.iter().collect(),
-            ("scanpath" | "exclude" | "include" | "playgo_off" | "overlay_off" | "ampr_installed_on" | "ampr_installed_off" | "ampr_off" | "fan_games" | "image_sector", _) => return Err(format!("{k}: expected an array of strings")),
+            ("scanpath" | "exclude" | "include" | "hidden_installed" | "playgo_off" | "overlay_off" | "ampr_installed_on" | "ampr_installed_off" | "ampr_off" | "fan_games" | "image_sector", Value::Array(a)) => a.iter().collect(),
+            ("scanpath" | "exclude" | "include" | "hidden_installed" | "playgo_off" | "overlay_off" | "ampr_installed_on" | "ampr_installed_off" | "ampr_off" | "fan_games" | "image_sector", _) => return Err(format!("{k}: expected an array of strings")),
             _ => vec![val],
         };
         for x in vals {
