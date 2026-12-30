@@ -142,8 +142,11 @@ int km_sqlite_backup(const char *path, const char *out, char *err, size_t errlen
     if (rc == SQLITE_OK) {
         sqlite3_backup *b = sqlite3_backup_init(dst, "main", src, "main");
         if (b) {
-            sqlite3_backup_step(b, -1);
+            int step = sqlite3_backup_step(b, -1);
             rc = sqlite3_backup_finish(b);
+            /* A busy source is documented as not reported by finish. */
+            if (rc == SQLITE_OK && step != SQLITE_DONE)
+                rc = step;
         } else {
             rc = sqlite3_errcode(dst);
         }

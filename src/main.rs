@@ -1424,6 +1424,10 @@ fn main() {
         // ponytail: a rebuilt title already on the home screen keeps its app.db version and name.
         if !state.game_running() {
             install_staged(&state, &s, &mut staged, &mut registered, &mut failed);
+            // It can take minutes: no app.db or last_pass.json write once rest mode or a stop began.
+            if shutdown::stopping() {
+                continue;
+            }
             register::sync_snd0info_if_changed(&registered);
             register::keep_hidden(|| state.settings.lock().unwrap().hidden_installed.clone());
         }
