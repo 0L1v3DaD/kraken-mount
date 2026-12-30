@@ -389,10 +389,10 @@ until the manifest changes). Toasts follow the console language, not `ui_lang`.
 - Module name case (`repair_module_case`, SMP `repair_module_case_for_source`; once per run per folder, from
   `cache::check` before the build): in a folder game (not an image) and a backport on a writable UFS/BFS under `/data`
   or `/mnt/ext0|1`, a `*.prx`/`*.sprx` whose name differs only in case from its built name (`module_name`) is hard
-  linked to that name (lowercase extension), then unlinked (rolling back the link if unlink fails; falling back to
+  linked to that name (lowercase extension), then unlinked (both names stay if unlink fails; falling back to
   `rename` after a `symlink_metadata` check when `link` fails with `EOPNOTSUPP`, e.g. BFS on `/mnt/ext1`); never over
-  a distinct file. A module modified in the last 60 s (mtime) or any rename failure defers the folder to the next pass
-  instead of latching it done. Each rename or failure is logged with the title id.
+  a distinct file. A module modified in the last 60 s (mtime) defers the folder to the next pass; a failed rename waits
+  for the next run. Each rename or failure is logged with the title id.
 - Purge (settings): delete caches of titles not in the library (`register::unmount_title` first, `ps4fake::unmount` for a `.done`
   kind `ps4pkg`, whose registration stays as a folder title's does;
   a dir whose unmount fails is skipped and logged), empty and rebuild the rest. An installed title (`installed::copy_in`
@@ -731,9 +731,9 @@ layers). Then what holds each busy mount is logged (a mount on or under it, else
 and the session is kept (the title stays in `running`,
 so the scan stays paused while layers are mounted) and retried unforced every 5 s
 (`KEPT_RETRY_MS`): gone layers answer ENOENT/EINVAL, so it ends once they are gone. A kept session whose
-game is gone (no process of the title, looked up at each retry) and that holds nothing of the title (no overlay, no backport redirect, no mount under
+game is gone (no process of the title, looked up at each retry) and that holds nothing of the title (no overlay, no busy backport redirect, no mount under
 `<sandbox>/app0`), only `/data`, font or drive-alias nullfs (e.g. ours under a nullfs ShellCore left at
-`<sandbox>/data` on FW 13.60), is stale (`Session::stale`): it leaves `running` (logged), so the scan, launch and quit
+`<sandbox>/data` on FW 13.60) or redirects whose delete fails with something else than EBUSY, is stale (`Session::stale`): it leaves `running` (logged), so the scan, launch and quit
 go on, and it is still retried every 5 s until the mounts or the sandbox dir go. An exec of the title
 in that sandbox takes the kept session over; a new sandbox of the same title wins over a stale one's dir
 (`resolve_sandbox`). A later copy of the payload (or a restarted watcher) adopts the overlay, `/data`, USB, font, writable `/app0`

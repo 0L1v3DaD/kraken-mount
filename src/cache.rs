@@ -589,12 +589,6 @@ fn os_errno(e: &Error) -> Option<i32> {
     e.raw_os_error().map(|c| if c as u32 >> 16 == 0x8002 { c & 0xffff } else { c })
 }
 
-/// Whether `dir` lists an entry whose exact name is `name` (distinguishes a real hard link from a
-/// case-insensitive filesystem alias).
-fn dir_has_exact(dir: &Path, name: &std::ffi::OsStr) -> bool {
-    fs::read_dir(dir).is_ok_and(|mut rd| rd.any(|e| e.is_ok_and(|e| e.file_name() == name)))
-}
-
 /// Renames module `from` to `to` (same directory, differing only in case), never overwriting a
 /// distinct entry (matches `files::rename_new` conventions). Returns `Ok(true)` when renamed and
 /// `Ok(false)` when `to` is already a hard link to `from`.
@@ -606,49 +600,17 @@ fn rename_module_ops(
     unlink: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<bool> {
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicU64, Ordering};
     let exists = || Error::new(ErrorKind::AlreadyExists, format!("{} already exists", to.display()));
-    let mut recase = false;
     match fs::symlink_metadata(to) {
-        Ok(t) if t.dev() == from_meta.dev() && t.ino() == from_meta.ino() => {
-            if to.parent().zip(to.file_name()).is_some_and(|(d, n)| dir_has_exact(d, n)) {
-                // Linked by an earlier run whose unlink failed: both names work, nothing to log each run.
-                return Ok(false);
-            }
-            // Same inode without an exact entry in dir: case-insensitive FS alias of `from`.
-            recase = true;
-        }
+        // Linked by an earlier run whose unlink failed: both names work, nothing to log each run.
+        Ok(t) if t.dev() == from_meta.dev() && t.ino() == from_meta.ino() => return Ok(false),
         Ok(_) => return Err(exists()),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    if recase {
-        // Two-step rename via a temp name so a case-insensitive FS updates the case rather than
-        // treating direct rename as a no-op (as files::move_now Way::Recase).
-        static TMP_N: AtomicU64 = AtomicU64::new(0);
-        let tmp = from.with_file_name(format!(".kraken-case-{}-{}", std::process::id(), TMP_N.fetch_add(1, Ordering::Relaxed)));
-        match fs::symlink_metadata(&tmp) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Ok(_) => return Err(Error::new(ErrorKind::AlreadyExists, format!("{} already exists", tmp.display()))),
-            Err(e) => return Err(e),
-        }
-        fs::rename(from, &tmp)?;
-        if let Err(e) = fs::rename(&tmp, to) {
-            let _ = fs::rename(&tmp, from);
-            return Err(e);
-        }
-        return Ok(true);
-    }
     match link(from, to) {
-        Ok(()) => match unlink(from) {
-            Ok(()) => Ok(true),
-            Err(e) => {
-                // Roll back the new hard link (if rollback also fails, both names point to the
-                // same inode and the next pass skips via the same-inode exact-entry check).
-                let _ = fs::remove_file(to);
-                Err(e)
-            }
-        },
+        // A failed unlink keeps both names: the loader finds the built one.
+        Ok(()) => unlink(from).map(|()| true),
         Err(e) if os_errno(&e) == Some(libc::EEXIST) => Err(exists()),
         Err(e) if os_errno(&e) == Some(libc::EOPNOTSUPP) || e.kind() == ErrorKind::Unsupported => {
             // BFS (/mnt/ext1) refuses link(2) with EOPNOTSUPP: fall back to rename(2) after
@@ -706,30 +668,23 @@ fn repair_module_case_in(
     if modules.iter().any(|(_, m)| (0..60).contains(&(now - m.mtime()))) {
         return false;
     }
-    let mut ok = true;
     for (path, m) in modules {
         let (Some(file), Some(dir)) = (path.file_name().and_then(|n| n.to_str()), path.parent()) else { continue };
         let Some(target) = module_name(&path).and_then(|built| module_case_target(file, &built)) else { continue };
         match rename(&path, &dir.join(&target), &m) {
             Ok(true) => log!("{tid}: module {} renamed to {target} (its built name)", path.display()),
             Ok(false) => {}
-            Err(e) => {
-                log!("{tid}: module {} not renamed to {target}: {e}", path.display());
-                // A distinct file already holding the built name will never resolve on its own:
-                // log it once and latch the folder instead of re-walking every scan pass.
-                if e.kind() != ErrorKind::AlreadyExists {
-                    ok = false;
-                }
-            }
+            Err(e) => log!("{tid}: module {} not renamed to {target}: {e}", path.display()),
         }
     }
-    ok
+    // A failed rename is not retried in this run: each retry walks the whole folder and logs again.
+    true
 }
 
 /// SMP repair_module_case_for_source (sm_scan.c): renames a `*.prx`/`*.sprx` under `root` to its built name when they differ
 /// only in case (the loader opens by exact name, UFS/BFS are case-sensitive). Only on writable UFS/BFS (under /data, /mnt/ext0|1),
 /// never over a distinct file (hard link then unlink; falls back to rename on EOPNOTSUPP for BFS). False (retry next pass)
-/// while a module changed in the last minute or any rename failed.
+/// while a module changed in the last minute; a failed rename is logged and waits for the next run.
 fn repair_module_case(tid: &str, root: &Path) -> bool {
     if !["/data", "/mnt/ext0", "/mnt/ext1"].iter().any(|p| root.starts_with(p)) {
         return true;
@@ -758,7 +713,7 @@ fn repair_once(done: &std::sync::Mutex<Vec<PathBuf>>, root: &Path, repair: impl 
 }
 
 /// `repair_module_case` for a folder game (not an image) and its backport, once per run per folder, before `check` reads the inputs.
-/// A folder skipped for a module in flight or a failed rename is retried next pass. ponytail: its own walk besides fix_access's;
+/// A folder skipped for a module in flight is retried next pass. ponytail: its own walk besides fix_access's;
 /// every module header is read once per run per folder (no SMP fingerprint memo).
 fn repair_modules(src: &Source) {
     static DONE_RUN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
@@ -2004,8 +1959,8 @@ mod tests {
     }
 
     #[test]
-    fn rename_module_rolls_back_hard_link_when_unlink_fails() {
-        let dir = tmp_dir("rollback");
+    fn rename_module_keeps_both_names_when_unlink_fails() {
+        let dir = tmp_dir("unlink");
         let from = dir.join("foo.prx");
         let to = dir.join("bar.prx");
         fs::write(&from, b"mod").unwrap();
@@ -2021,7 +1976,8 @@ mod tests {
         .unwrap_err();
         assert_eq!(os_errno(&err), Some(libc::EACCES));
         assert!(from.exists());
-        assert!(!to.exists(), "rollback must remove the newly created hard link");
+        assert!(to.exists());
+        fs::remove_file(&to).unwrap();
 
         // Non-EOPNOTSUPP hard_link errors must NOT fall back to fs::rename.
         let err = rename_module_ops(
@@ -2044,35 +2000,23 @@ mod tests {
     }
 
     #[test]
-    fn repair_module_case_does_not_latch_on_error_and_latches_on_success() {
+    fn repair_module_case_latches_on_error() {
         let dir = tmp_dir("latch");
         let mod_path = dir.join("libfoo.prx");
         fs::write(&mod_path, make_elf("libFoo.prx")).unwrap();
         let mtime = fs::symlink_metadata(&mod_path).unwrap().modified().unwrap()
             .duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
-        let now = mtime + 120; // past the 60s in-flight deferral window
 
-        let done = std::sync::Mutex::new(Vec::new());
-        // First pass: rename fails -> repair returns false -> NOT latched into `done`.
-        let ran1 = repair_once(&done, &dir, |r| {
-            repair_module_case_in("PPSA00001", r, now, |_, _, _| Err(Error::from_raw_os_error(libc::EIO)))
-        });
-        assert!(ran1);
-        assert!(done.lock().unwrap().is_empty(), "failed repair must not latch DONE_RUN");
-
-        // Second pass: EOPNOTSUPP fallback (or case-insensitive recase) succeeds -> latched.
-        let ran2 = repair_once(&done, &dir, |r| {
-            repair_module_case_in("PPSA00001", r, now, |from, to, meta| {
-                rename_module_ops(from, to, meta, |_, _| Err(Error::from_raw_os_error(libc::EOPNOTSUPP)), |p| fs::remove_file(p))
-            })
-        });
-        assert!(ran2);
-        assert_eq!(done.lock().unwrap().as_slice(), &[dir.clone()]);
-        assert!(dir_has_exact(&dir, std::ffi::OsStr::new("libFoo.prx")));
-
-        // Third pass: already latched -> skipped.
-        let ran3 = repair_once(&done, &dir, |_| panic!("must not re-run once latched"));
-        assert!(!ran3);
+        let (done, tries) = (std::sync::Mutex::new(Vec::new()), std::cell::Cell::new(0));
+        for _ in 0..2 {
+            repair_once(&done, &dir, |r| {
+                repair_module_case_in("PPSA00001", r, mtime + 120, |_, _, _| {
+                    tries.set(tries.get() + 1);
+                    Err(Error::from_raw_os_error(libc::EIO))
+                })
+            });
+        }
+        assert_eq!(tries.get(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 

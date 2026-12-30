@@ -720,11 +720,15 @@ fn write_response_vectored(w: &mut impl Write, head: &[u8], body: &[u8]) -> std:
     let mut b_off = 0usize;
     while h_off < head.len() || b_off < body.len() {
         let n = if h_off < head.len() && b_off < body.len() {
-            w.write_vectored(&[IoSlice::new(&head[h_off..]), IoSlice::new(&body[b_off..])])?
+            w.write_vectored(&[IoSlice::new(&head[h_off..]), IoSlice::new(&body[b_off..])])
         } else if h_off < head.len() {
-            w.write(&head[h_off..])?
+            w.write(&head[h_off..])
         } else {
-            w.write(&body[b_off..])?
+            w.write(&body[b_off..])
+        };
+        let n = match n {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            n => n?,
         };
         if n == 0 {
             return Err(std::io::ErrorKind::WriteZero.into());

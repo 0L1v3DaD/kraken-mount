@@ -1288,17 +1288,14 @@ fn ensure_tile(port: u16) -> io::Result<String> {
         log!("tile {TILE_ID}: not in {APP_DB}; registering it");
     }
     ctx(fs::write(TILE_MARKER, "pending\n"), || format!("write {TILE_MARKER}"))?;
-    match resolved(&INSTALL_FN, resolve_install, TILE_ID) {
-        Ok(_) => {}
-        Err(ResolveErr::Step(e)) => return Err(err(e)),
-        Err(ResolveErr::Missing(e)) => {
-            // No InstallAll there: the pending marker makes the next start try again.
-            if install_all_unsafe() {
-                return Err(err(e));
-            }
-            *TILE_STAGED.lock().unwrap() = Some(hash);
-            return Ok(format!("staged for the next sceAppInstUtilAppInstallAll, wrote {written:?}"));
+    // A resolution that did not return is staged too: nothing else registers the tile in this run.
+    if let Err(e) = resolved(&INSTALL_FN, resolve_install, TILE_ID) {
+        // No InstallAll there: the pending marker makes the next start try again.
+        if install_all_unsafe() {
+            return Err(err(e.into_message()));
         }
+        *TILE_STAGED.lock().unwrap() = Some(hash);
+        return Ok(format!("staged for the next sceAppInstUtilAppInstallAll, wrote {written:?}"));
     }
     install_title_dir(TILE_ID)?;
     ctx(fs::write(TILE_MARKER, format!("{hash}\n")), || format!("write {TILE_MARKER}"))?;

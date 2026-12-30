@@ -433,6 +433,8 @@ struct Session {
     backport: Option<Want>,
     /// The sandbox whose /app0 holds our backport redirects (nsfs.rs), released at cleanup.
     redirected: Option<String>,
+    /// The last redirect cleanup failed with something else than EBUSY.
+    redirect_failed: bool,
     /// now_ms when the session started (the sandbox seen, else the exec): the redirect timing.
     seen: u64,
     /// A fake-signed launch not exec'd yet: the exec, or its absence, is the kstuff verdict.
@@ -455,10 +457,10 @@ impl Session {
         self.ready.is_none() && self.grace.is_none() && self.cleanup.is_none()
     }
 
-    /// Kept with the game gone and nothing of the title left (no overlay, redirect or /app0 mount),
-    /// only /data, fonts or a drive alias that will not come off: not `running`, still retried.
+    /// Kept with the game gone and nothing of the title left (no overlay, busy redirect or /app0 mount), only /data,
+    /// fonts, a drive alias or redirects whose delete fails: not `running`, still retried.
     fn stale(&self) -> bool {
-        self.kept && self.no_game && self.pids.is_empty() && self.layers.is_empty() && self.redirected.is_none()
+        self.kept && self.no_game && self.pids.is_empty() && self.layers.is_empty() && (self.redirected.is_none() || self.redirect_failed)
             && !self.data.iter().any(|(p, _)| p.ends_with("/app0") || p.contains("/app0/"))
     }
 
@@ -476,7 +478,7 @@ impl Session {
             .filter(|w| w.backport.is_some() || w.hide_ampr);
         Session {
             tid: tid.to_string(), lib: None, srcs, layers: Vec::new(), data: Vec::new(), made: Vec::new(), drives: None, drive_tries: Vec::new(), ready: None, pids: Vec::new(), cleanup: None, kept: false, no_game: false, grace: None, no_pid: false,
-            exits: Vec::new(), backport, redirected: None, seen: now_ms(), kstuff: !ps4 && fake_signed(tid, installed), overlaid: false,
+            exits: Vec::new(), backport, redirected: None, redirect_failed: false, seen: now_ms(), kstuff: !ps4 && fake_signed(tid, installed), overlaid: false,
         }
     }
 
@@ -896,6 +898,7 @@ impl Session {
     /// Releases `self.redirected` via `release_nsfs`, clearing it only when all entries are gone.
     fn release_redirects(&mut self, release_nsfs: impl FnOnce(&str) -> Option<i32>) -> Option<i32> {
         let err = self.redirected.as_deref().and_then(release_nsfs);
+        self.redirect_failed = err.is_some_and(|e| e != libc::EBUSY);
         if err.is_none() {
             self.redirected = None;
         }
@@ -1670,7 +1673,7 @@ impl Watcher {
                     s.no_game = pid.is_none();
                     s.cleanup = Some((deadline, now + KEPT_RETRY_MS));
                     if s.stale() {
-                        tlog!("{} game gone, only sandbox nullfs left: no longer running (scan, launch and quit go on); unmount retried every {KEPT_RETRY_MS} ms: {name}", s.tid);
+                        tlog!("{} game gone, only sandbox nullfs or failed redirects left: no longer running (scan, launch and quit go on); unmount retried every {KEPT_RETRY_MS} ms: {name}", s.tid);
                     }
                 }
             }
@@ -1828,16 +1831,19 @@ mod tests {
     }
 
     #[test]
-    fn release_redirects_keeps_session_non_stale_on_non_ebusy_error() {
+    fn only_busy_redirects_keep_a_session_running() {
         let mut s = Session::new("PPSA00001");
         s.redirected = Some("PPSA00001_000".into());
         s.kept = true;
         s.no_game = true;
 
-        // Retained with non-EBUSY error: `redirected` stays set and session is NOT stale.
+        assert_eq!(s.release_redirects(|_| Some(libc::EBUSY)), Some(libc::EBUSY));
+        assert!(!s.stale());
+
+        // Another error: the redirects stay recorded for the retry, the title leaves `running`.
         assert_eq!(s.release_redirects(|_| Some(libc::EIO)), Some(libc::EIO));
         assert_eq!(s.redirected.as_deref(), Some("PPSA00001_000"));
-        assert!(!s.stale());
+        assert!(s.stale());
 
         // Once released (None): `redirected` clears and session can finish/be stale.
         assert_eq!(s.release_redirects(|_| None), None);
